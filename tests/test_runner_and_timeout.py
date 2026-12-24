@@ -1,0 +1,584 @@
+from __future__ import annotations
+
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from leetbench.models import (
+    BenchmarkRuntimeError,
+    BenchmarkTimeoutError,
+    ConfigValidationError,
+    DifferentialMismatchError,
+)
+from leetbench.runner import compare_solutions, run_benchmark
+
+
+def _write_py(tmp_path: Path, name: str, code: str) -> Path:
+    path = tmp_path / name
+    path.write_text(code, encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# TimingStats invariants, stdout capture, memory, mutation & stateful isolation
+# ---------------------------------------------------------------------------
+
+
+def test_run_benchmark_timing_stats_memory_and_stdout_capture(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sol_no_alloc = _write_py(
+        tmp_path,
+        "sol_small_mem.py",
+        """
+class Solution:
+    def sumFirst(self, nums: list[int]) -> int:
+        print("NOISY_USER_STDOUT")
+        total = 0
+        for x in nums:
+            total += x
+        return total
+""",
+    )
+    sol_heavy_alloc = _write_py(
+        tmp_path,
+        "sol_big_mem.py",
+        """
+class Solution:
+    def sumFirst(self, nums: list[int]) -> int:
+        buf = [x for x in nums] + [0 for _ in nums]
+        return sum(buf)
+""",
+    )
+    cfg_path = _write_py(
+        tmp_path,
+        "cfg.py",
+        """
+from leetbench.generators import gen_list
+SIZES = [50, 200, 800, 3200]
+STRATA = ["random"]
+
+def generate(n, rng, stratum):
+    return (gen_list(n, rng, stratum),)
+
+def validate(inputs, output):
+    (nums,) = inputs
+    return output == sum(nums)
+""",
+    )
+
+    res_small = run_benchmark(
+        sol_no_alloc,
+        cfg_path,
+        samples=6,
+        warmup=2,
+        seed=42,
+        timeout=5.0,
+        profile=False,
+    )
+    captured = capsys.readouterr()
+    assert "NOISY_USER_STDOUT" not in captured.out
+    assert "NOISY_USER_STDOUT" not in captured.err
+
+    assert res_small.validation_passed is True
+    assert res_small.cases_validated == 4 * 3
+    assert len(res_small.measurements) == 4
+    assert res_small.profile.enabled is False
+
+    for m in res_small.measurements:
+        t = m.timing
+        assert t.samples == 6
+        assert len(t.raw_ns) == 6
+        assert t.min_ns <= t.q25_ns <= t.median_ns <= t.q75_ns <= t.max_ns
+        assert math.isclose(t.iqr_ns, t.q75_ns - t.q25_ns, rel_tol=1e-9, abs_tol=1e-9)
+        assert t.q25_ns <= t.p95_ns <= t.max_ns
+        assert m.memory.measured is True
+        assert m.memory.peak_bytes >= m.memory.current_bytes >= 0
+        assert "tracemalloc" in m.memory.note.lower()
+        assert "rss" in m.memory.note.lower()
+
+    res_heavy = run_benchmark(
+        sol_heavy_alloc,
+        cfg_path,
+        samples=4,
+        warmup=1,
+        seed=42,
+        timeout=5.0,
+        profile=False,
+    )
+    # At largest size (3200), allocation-heavy solution should show higher peak traced bytes
+    assert (
+        res_heavy.measurements[-1].memory.peak_bytes
+        > res_small.measurements[-1].memory.peak_bytes
+    )
+
+
+def test_mutating_algorithms_and_stateful_solution_isolation(tmp_path: Path) -> None:
+    """In-place list/linked-list/matrix mutators and stateful Solution get fresh inputs & instances."""
+    # 1. In-place list sorter returning None + stateful counter check
+    mut_list_sol = _write_py(
+        tmp_path,
+        "mut_list.py",
+        """
+class Solution:
+    def __init__(self):
+        self.calls = 0
+
+    def sortInPlace(self, nums: list[int]) -> None:
+        self.calls += 1
+        assert self.calls == 1, "Solution instance leaked across samples!"
+        # If nums were already sorted from a previous sample, assert would not catch it,
+        # so we check reverse-sorted input stays unsorted at entry in reverse_sorted stratum.
+        if len(nums) >= 2:
+            assert nums[0] > nums[-1], "Input was mutated by a previous sample/warmup!"
+        nums.sort()
+""",
+    )
+    mut_list_cfg = _write_py(
+        tmp_path,
+        "mut_list_cfg.py",
+        """
+SIZES = [20, 40]
+STRATA = ["reverse_sorted"]
+
+def generate(n, rng, stratum):
+    return (list(range(n, 0, -1)),)
+
+def validate(inputs, output):
+    (final_nums,) = inputs
+    return output is None and final_nums == sorted(final_nums)
+""",
+    )
+    res_list = run_benchmark(
+        mut_list_sol,
+        mut_list_cfg,
+        samples=4,
+        warmup=2,
+        profile=False,
+    )
+    assert res_list.validation_passed is True
+
+    # 2. In-place linked list mutator + matrix mutator
+    mut_ll_sol = _write_py(
+        tmp_path,
+        "mut_ll.py",
+        """
+class Solution:
+    def bumpNodes(self, head: Optional[ListNode], grid: List[List[int]]) -> List[int]:
+        if head is not None:
+            assert head.val == 1, "Linked list mutated across calls!"
+        assert grid[0][0] == 10, "Matrix mutated across calls!"
+        curr = head
+        out = []
+        while curr is not None:
+            curr.val += 100
+            out.append(curr.val)
+            curr = curr.next
+        grid[0][0] = -1
+        return out
+""",
+    )
+    mut_ll_cfg = _write_py(
+        tmp_path,
+        "mut_ll_cfg.py",
+        """
+from leetbench.structures import list_to_linked_list
+
+SIZES = [5]
+STRATA = ["default"]
+
+def generate(n, rng):
+    return (list_to_linked_list([1, 2, 3]), [[10, 20]])
+
+def validate(orig_inputs, output, final_inputs):
+    orig_head, orig_grid = orig_inputs
+    final_head, final_grid = final_inputs
+    return (
+        orig_head.val == 1
+        and orig_grid[0][0] == 10
+        and final_head.val == 101
+        and final_grid[0][0] == -1
+        and output == [101, 102, 103]
+    )
+""",
+    )
+    res_ll = run_benchmark(mut_ll_sol, mut_ll_cfg, samples=4, warmup=2, profile=False)
+    assert res_ll.validation_passed is True
+
+
+# ---------------------------------------------------------------------------
+# Validation failure & runtime exceptions
+# ---------------------------------------------------------------------------
+
+
+def test_run_benchmark_validation_failure_and_runtime_error(tmp_path: Path) -> None:
+    cfg = _write_py(
+        tmp_path,
+        "cfg.py",
+        """
+SIZES = [10, 20]
+def generate(n, rng):
+    return (list(range(n)),)
+def validate(inputs, output):
+    return output == len(inputs[0])
+""",
+    )
+    wrong_sol = _write_py(
+        tmp_path,
+        "wrong.py",
+        """
+class Solution:
+    def solve(self, nums):
+        return len(nums) + 1
+""",
+    )
+    with pytest.raises(DifferentialMismatchError):
+        run_benchmark(wrong_sol, cfg, samples=2, warmup=0, profile=False)
+
+    crash_sol = _write_py(
+        tmp_path,
+        "crash.py",
+        """
+class Solution:
+    def solve(self, nums):
+        raise ZeroDivisionError("boom inside user solution")
+""",
+    )
+    with pytest.raises(BenchmarkRuntimeError) as exc_info:
+        run_benchmark(crash_sol, cfg, samples=2, warmup=0, profile=False)
+    assert "ZeroDivisionError" in exc_info.value.traceback_text
+
+
+# ---------------------------------------------------------------------------
+# Differential comparison & statistical inconclusive handling
+# ---------------------------------------------------------------------------
+
+
+def test_compare_solutions_equivalent_and_differing_outputs(tmp_path: Path) -> None:
+    sol_a = _write_py(
+        tmp_path,
+        "sol_a.py",
+        """
+class Solution:
+    def total(self, nums: list[int]) -> int:
+        s = 0
+        for x in nums:
+            s += x
+        return s
+""",
+    )
+    sol_b = _write_py(
+        tmp_path,
+        "sol_b.py",
+        """
+class Solution:
+    def total(self, nums: list[int]) -> int:
+        return sum(nums)
+""",
+    )
+    sol_bad = _write_py(
+        tmp_path,
+        "sol_bad.py",
+        """
+class Solution:
+    def total(self, nums: list[int]) -> int:
+        return sum(nums) + 1
+""",
+    )
+    cfg = _write_py(
+        tmp_path,
+        "cfg.py",
+        """
+from leetbench.generators import gen_list
+SIZES = [10, 20]
+STRATA = ["random"]
+def generate(n, rng, stratum):
+    return (gen_list(n, rng, stratum),)
+""",
+    )
+
+    cmp_ok = compare_solutions(
+        sol_a, sol_b, cfg, samples=5, warmup=1, timeout=5.0, profile=False
+    )
+    assert cmp_ok.differential.passed is True
+    assert cmp_ok.differential.cases_checked == 2 * 3
+    assert len(cmp_ok.comparisons) == 2
+
+    with pytest.raises(DifferentialMismatchError):
+        compare_solutions(
+            sol_a, sol_bad, cfg, samples=3, warmup=0, timeout=5.0, profile=False
+        )
+
+
+def test_compare_in_place_none_returning_mismatch(tmp_path: Path) -> None:
+    sol_a = _write_py(
+        tmp_path,
+        "inplace_a.py",
+        """
+class Solution:
+    def mutate(self, nums: list[int]) -> None:
+        nums.sort()
+""",
+    )
+    sol_b = _write_py(
+        tmp_path,
+        "inplace_b.py",
+        """
+class Solution:
+    def mutate(self, nums: list[int]) -> None:
+        nums.sort(reverse=True)
+""",
+    )
+    cfg = _write_py(
+        tmp_path,
+        "cfg.py",
+        """
+SIZES = [10]
+def generate(n, rng):
+    return ([rng.randint(0, 100) for _ in range(n)],)
+""",
+    )
+    with pytest.raises(DifferentialMismatchError, match="Mutated in-place"):
+        compare_solutions(sol_a, sol_b, cfg, samples=2, warmup=0, profile=False)
+
+
+def test_compare_multiple_valid_outputs_validate_only_and_with_comparator(
+    tmp_path: Path,
+) -> None:
+    sol_first = _write_py(
+        tmp_path,
+        "first_idx.py",
+        """
+class Solution:
+    def findDuplicate(self, nums: list[int]) -> int:
+        return 0
+""",
+    )
+    sol_last = _write_py(
+        tmp_path,
+        "last_idx.py",
+        """
+class Solution:
+    def findDuplicate(self, nums: list[int]) -> int:
+        return len(nums) - 1
+""",
+    )
+
+    # Case 1: validate only (no compare_outputs) -> A and B return different valid outputs
+    cfg_val_only = _write_py(
+        tmp_path,
+        "cfg_val_only.py",
+        """
+SIZES = [5, 10]
+def generate(n, rng):
+    return ([7] * n,)
+def validate(inputs, output):
+    (nums,) = inputs
+    return 0 <= output < len(nums) and nums[output] == 7
+""",
+    )
+    res1 = compare_solutions(
+        sol_first, sol_last, cfg_val_only, samples=3, warmup=1, profile=False
+    )
+    assert res1.differential.passed is True
+    assert res1.differential.used_validator is True
+    assert res1.differential.used_custom_comparator is False
+
+    # Case 2: validate + 5-arg compare_outputs
+    cfg_both = _write_py(
+        tmp_path,
+        "cfg_both.py",
+        """
+SIZES = [5, 10]
+def generate(n, rng):
+    return ([7] * n,)
+def validate(inputs, output):
+    (nums,) = inputs
+    return 0 <= output < len(nums) and nums[output] == 7
+def compare_outputs(orig_inputs, out_a, final_a, out_b, final_b):
+    (nums,) = orig_inputs
+    return nums[out_a] == nums[out_b]
+""",
+    )
+    res2 = compare_solutions(
+        sol_first, sol_last, cfg_both, samples=3, warmup=1, profile=False
+    )
+    assert res2.differential.passed is True
+    assert res2.differential.used_validator is True
+    assert res2.differential.used_custom_comparator is True
+
+
+def test_compare_identical_trivial_solutions_marked_inconclusive(tmp_path: Path) -> None:
+    sol_a = _write_py(
+        tmp_path,
+        "id_a.py",
+        """
+class Solution:
+    def identity(self, x: int) -> int:
+        return x
+""",
+    )
+    sol_b = _write_py(
+        tmp_path,
+        "id_b.py",
+        """
+class Solution:
+    def identity(self, x: int) -> int:
+        return x
+""",
+    )
+    cfg = _write_py(
+        tmp_path,
+        "cfg_id.py",
+        """
+SIZES = [10, 20]
+def generate(n, rng):
+    return (n,)
+""",
+    )
+    res = compare_solutions(sol_a, sol_b, cfg, samples=8, warmup=2, profile=False)
+    assert res.overall_winner == "inconclusive"
+    assert res.overall_speedup is None
+    assert all(not c.statistically_meaningful for c in res.comparisons)
+
+
+# ---------------------------------------------------------------------------
+# Timeout isolation & orphan prevention + non-smallest size generator errors
+# ---------------------------------------------------------------------------
+
+
+def test_timeout_isolation_run_and_compare_no_orphans(tmp_path: Path) -> None:
+    pid_file_run = tmp_path / "run_child.pid"
+    inf_sol = _write_py(
+        tmp_path,
+        "infinite.py",
+        f"""
+import os
+from pathlib import Path
+
+class Solution:
+    def loop(self, n: int) -> int:
+        Path({str(pid_file_run)!r}).write_text(str(os.getpid()))
+        while True:
+            pass
+""",
+    )
+    fast_sol = _write_py(
+        tmp_path,
+        "fast.py",
+        """
+class Solution:
+    def loop(self, n: int) -> int:
+        return n
+""",
+    )
+    cfg = _write_py(
+        tmp_path,
+        "cfg_timeout.py",
+        """
+SIZES = [100]
+STRATA = ["adversarial"]
+def generate(n, rng, stratum):
+    return (n,)
+""",
+    )
+
+    t0 = time.monotonic()
+    with pytest.raises(BenchmarkTimeoutError) as exc_run:
+        run_benchmark(
+            inf_sol, cfg, samples=2, warmup=0, timeout=0.4, profile=False
+        )
+    elapsed_run = time.monotonic() - t0
+    assert elapsed_run < 3.0
+    assert exc_run.value.solution_label == "solution"
+    assert exc_run.value.size == 100
+    assert exc_run.value.stratum == "adversarial"
+    assert exc_run.value.timeout_s == pytest.approx(0.4)
+
+    assert pid_file_run.exists()
+    killed_pid = int(pid_file_run.read_text().strip())
+    # Verify process is no longer alive
+    check = subprocess.run(
+        ["kill", "-0", str(killed_pid)],
+        capture_output=True,
+        check=False,
+    )
+    assert check.returncode != 0
+
+    # Compare: fast solution_a vs infinite-loop solution_b
+    pid_file_cmp = tmp_path / "cmp_b.pid"
+    inf_sol_b = _write_py(
+        tmp_path,
+        "infinite_b.py",
+        f"""
+import os
+from pathlib import Path
+
+class Solution:
+    def loop(self, n: int) -> int:
+        Path({str(pid_file_cmp)!r}).write_text(str(os.getpid()))
+        while True:
+            pass
+""",
+    )
+    with pytest.raises(BenchmarkTimeoutError) as exc_cmp:
+        compare_solutions(
+            fast_sol, inf_sol_b, cfg, samples=2, warmup=0, timeout=0.4, profile=False
+        )
+    assert exc_cmp.value.solution_label == "solution_b"
+    assert exc_cmp.value.size == 100
+    assert exc_cmp.value.stratum == "adversarial"
+    assert exc_cmp.value.timeout_s == pytest.approx(0.4)
+    if pid_file_cmp.exists():
+        cmp_pid = int(pid_file_cmp.read_text().strip())
+        assert (
+            subprocess.run(
+                ["kill", "-0", str(cmp_pid)], capture_output=True, check=False
+            ).returncode
+            != 0
+        )
+
+
+def test_runtime_generate_error_on_non_smallest_size(tmp_path: Path) -> None:
+    sol = _write_py(
+        tmp_path,
+        "sol.py",
+        """
+class Solution:
+    def solve(self, x: int) -> int:
+        return x
+""",
+    )
+    # Smallest size (10) returns valid 1-tuple, larger size (20) returns non-tuple
+    cfg_nontuple = _write_py(
+        tmp_path,
+        "cfg_bad_large_nontuple.py",
+        """
+SIZES = [10, 20]
+def generate(n, rng):
+    if n == 10:
+        return (n,)
+    return n
+""",
+    )
+    with pytest.raises(ConfigValidationError, match="tuple"):
+        run_benchmark(sol, cfg_nontuple, samples=2, warmup=0, profile=False)
+
+    # Smallest size (10) returns 1-tuple, larger size (20) returns wrong-arity 2-tuple
+    cfg_bad_arity = _write_py(
+        tmp_path,
+        "cfg_bad_large_arity.py",
+        """
+SIZES = [10, 20]
+def generate(n, rng):
+    if n == 10:
+        return (n,)
+    return (n, n)
+""",
+    )
+    with pytest.raises(ConfigValidationError, match="arity mismatch"):
+        run_benchmark(sol, cfg_bad_arity, samples=2, warmup=0, profile=False)
