@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import heapq
+import importlib
 import importlib.util
 import inspect
 import math
@@ -10,7 +12,11 @@ import sys
 import uuid
 from collections import Counter, defaultdict, deque
 from pathlib import Path
-from typing import Any, Callable, Dict, Final, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Final, List, Optional, Sequence, Set, Tuple
+
+if TYPE_CHECKING:
+    from leetbench.config_api import BenchmarkConfig
+    from leetbench.problems.spec import ProblemSpec
 
 from leetbench.generators import DEFAULT_STRATA
 from leetbench.models import (
@@ -358,9 +364,87 @@ def _accepts_arity(min_pos: int, max_pos: int | None, n: int) -> bool:
     return min_pos <= n and (max_pos is None or max_pos >= n)
 
 
+def _validate_sizes_seq(
+    raw_sizes: Any,
+    *,
+    min_n: int,
+    label: str,
+    require_list_or_tuple: bool = False,
+) -> list[int]:
+    if require_list_or_tuple:
+        valid_container = isinstance(raw_sizes, (list, tuple))
+    else:
+        valid_container = not isinstance(raw_sizes, (str, bytes)) and isinstance(
+            raw_sizes, Sequence
+        )
+    if not valid_container or len(raw_sizes) == 0:
+        container_desc = "list or tuple" if require_list_or_tuple else "sequence"
+        raise ConfigValidationError(
+            f"{label} must be a non-empty {container_desc} of positive integers"
+        )
+    seen_sizes: set[int] = set()
+    sizes: list[int] = []
+    for s in raw_sizes:
+        if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
+            raise ConfigValidationError(
+                f"Invalid size {s!r} in {label}: "
+                f"all sizes must be strictly positive integers"
+            )
+        if s in seen_sizes:
+            raise ConfigValidationError(
+                f"Duplicate size {s} in {label}: sizes must be unique"
+            )
+        if s < min_n:
+            raise ConfigValidationError(
+                f"Size {s} in {label} is below minimum problem size min_n={min_n}"
+            )
+        seen_sizes.add(s)
+        sizes.append(s)
+    sizes.sort()
+    return sizes
+
+
+def _validate_strata_override(
+    strata: Sequence[str],
+    *,
+    declared_strata: Sequence[str] | None,
+    generate_arity: int,
+    source_desc: str,
+) -> list[str]:
+    if isinstance(strata, (str, bytes)) or not isinstance(strata, Sequence):
+        raise ConfigValidationError(
+            "'strata' override must be a sequence of stratum names, not a string"
+        )
+    if len(strata) == 0:
+        raise ConfigValidationError("Requested 'strata' override must not be empty")
+    selected_strata: list[str] = []
+    seen_req: set[str] = set()
+    for req in strata:
+        if not isinstance(req, str) or not req.strip():
+            raise ConfigValidationError(
+                f"Invalid requested stratum {req!r}: must be a non-empty string"
+            )
+        if declared_strata is not None and req not in declared_strata:
+            raise ConfigValidationError(
+                f"Requested stratum {req!r} is not in config STRATA {list(declared_strata)} "
+                f"({source_desc})"
+            )
+        if generate_arity == 2 and req != "default":
+            raise ConfigValidationError(
+                f"Requested stratum {req!r} is invalid for 2-argument generate(n, rng) "
+                f"in {source_desc}; only 'default' is allowed without a 3-argument "
+                f"generate(n, rng, stratum)"
+            )
+        if req not in seen_req:
+            seen_req.add(req)
+            selected_strata.append(req)
+    return selected_strata
+
+
 def load_config(
     path: str | Path,
     *,
+    sizes: Sequence[int] | None = None,
     strata: Sequence[str] | None = None,
 ) -> LoadedConfig:
     """Load and validate a LeetBench benchmark configuration module."""
@@ -371,31 +455,82 @@ def load_config(
         inject_prelude=False,
     )
 
-    if not hasattr(module, "SIZES") or getattr(module, "SIZES") is None:
-        sizes = list(DEFAULT_ADAPTIVE_SIZES)
-        sizes_explicit = False
-    else:
-        raw_sizes = getattr(module, "SIZES")
-        if not isinstance(raw_sizes, (list, tuple)) or len(raw_sizes) == 0:
+    min_n = 1
+    if hasattr(module, "MIN_N") and getattr(module, "MIN_N") is not None:
+        raw_min_n = getattr(module, "MIN_N")
+        if isinstance(raw_min_n, bool) or not isinstance(raw_min_n, int) or raw_min_n < 1:
             raise ConfigValidationError(
-                f"'SIZES' in {resolved} must be a non-empty list or tuple of positive integers"
+                f"'MIN_N' in {resolved} must be an integer >= 1, got {raw_min_n!r}"
             )
-        seen_sizes: set[int] = set()
-        sizes = []
-        for s in raw_sizes:
-            if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
-                raise ConfigValidationError(
-                    f"Invalid size {s!r} in 'SIZES' ({resolved}): "
-                    f"all sizes must be strictly positive integers"
-                )
-            if s in seen_sizes:
-                raise ConfigValidationError(
-                    f"Duplicate size {s} in 'SIZES' ({resolved}): sizes must be unique"
-                )
-            seen_sizes.add(s)
-            sizes.append(s)
-        sizes.sort()
+        min_n = raw_min_n
+
+    official_max_n: int | None = None
+    if (
+        hasattr(module, "OFFICIAL_MAX_N")
+        and getattr(module, "OFFICIAL_MAX_N") is not None
+    ):
+        raw_max_n = getattr(module, "OFFICIAL_MAX_N")
+        if isinstance(raw_max_n, bool) or not isinstance(raw_max_n, int) or raw_max_n < 1:
+            raise ConfigValidationError(
+                f"'OFFICIAL_MAX_N' in {resolved} must be an integer >= 1 or None, "
+                f"got {raw_max_n!r}"
+            )
+        official_max_n = raw_max_n
+
+    problem_id: int | None = None
+    if hasattr(module, "PROBLEM_ID") and getattr(module, "PROBLEM_ID") is not None:
+        raw_pid = getattr(module, "PROBLEM_ID")
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, int):
+            raise ConfigValidationError(
+                f"'PROBLEM_ID' in {resolved} must be an integer or None, got {raw_pid!r}"
+            )
+        problem_id = raw_pid
+
+    problem_slug: str | None = None
+    if hasattr(module, "PROBLEM_SLUG") and getattr(module, "PROBLEM_SLUG") is not None:
+        raw_slug = getattr(module, "PROBLEM_SLUG")
+        if not isinstance(raw_slug, str) or not raw_slug.strip():
+            raise ConfigValidationError(
+                f"'PROBLEM_SLUG' in {resolved} must be a non-empty string or None, "
+                f"got {raw_slug!r}"
+            )
+        problem_slug = raw_slug
+
+    official_constraints: dict[str, Any] | None = None
+    if (
+        hasattr(module, "OFFICIAL_CONSTRAINTS")
+        and getattr(module, "OFFICIAL_CONSTRAINTS") is not None
+    ):
+        raw_oc = getattr(module, "OFFICIAL_CONSTRAINTS")
+        if not isinstance(raw_oc, dict):
+            raise ConfigValidationError(
+                f"'OFFICIAL_CONSTRAINTS' in {resolved} must be a dict or None, "
+                f"got {type(raw_oc).__name__}"
+            )
+        official_constraints = dict(raw_oc)
+
+    file_sizes: list[int] | None = None
+    if hasattr(module, "SIZES") and getattr(module, "SIZES") is not None:
+        file_sizes = _validate_sizes_seq(
+            getattr(module, "SIZES"),
+            min_n=min_n,
+            label=f"'SIZES' in {resolved}",
+            require_list_or_tuple=True,
+        )
+
+    if sizes is not None:
+        final_sizes = _validate_sizes_seq(
+            sizes,
+            min_n=min_n,
+            label=f"'sizes' override ({resolved})",
+        )
         sizes_explicit = True
+    elif file_sizes is not None:
+        final_sizes = file_sizes
+        sizes_explicit = True
+    else:
+        final_sizes = list(DEFAULT_ADAPTIVE_SIZES)
+        sizes_explicit = False
 
     if not hasattr(module, "generate"):
         raise ConfigValidationError(f"Missing required 'generate' function in {resolved}")
@@ -435,36 +570,12 @@ def load_config(
             declared_strata.append(item)
 
     if strata is not None:
-        if isinstance(strata, (str, bytes)):
-            raise ConfigValidationError(
-                "'strata' override must be a sequence of stratum names, not a string"
-            )
-        if len(strata) == 0:
-            raise ConfigValidationError(
-                "Requested 'strata' override must not be empty"
-            )
-        selected_strata: list[str] = []
-        seen_req: set[str] = set()
-        for req in strata:
-            if not isinstance(req, str) or not req.strip():
-                raise ConfigValidationError(
-                    f"Invalid requested stratum {req!r}: must be a non-empty string"
-                )
-            if declared_strata is not None and req not in declared_strata:
-                raise ConfigValidationError(
-                    f"Requested stratum {req!r} is not in config STRATA {declared_strata} "
-                    f"({resolved})"
-                )
-            if generate_arity == 2 and req != "default":
-                raise ConfigValidationError(
-                    f"Requested stratum {req!r} is invalid for 2-argument generate(n, rng) "
-                    f"in {resolved}; only 'default' is allowed without a 3-argument "
-                    f"generate(n, rng, stratum)"
-                )
-            if req not in seen_req:
-                seen_req.add(req)
-                selected_strata.append(req)
-        final_strata = selected_strata
+        final_strata = _validate_strata_override(
+            strata,
+            declared_strata=declared_strata,
+            generate_arity=generate_arity,
+            source_desc=str(resolved),
+        )
     elif declared_strata is not None:
         final_strata = declared_strata
     elif generate_arity == 3:
@@ -519,7 +630,7 @@ def load_config(
 
     return LoadedConfig(
         file_path=str(resolved),
-        sizes=sizes,
+        sizes=final_sizes,
         strata=final_strata,
         generate_arity=generate_arity,
         has_validate=validate_fn is not None,
@@ -529,7 +640,302 @@ def load_config(
         validate_fn=validate_fn,
         compare_outputs_fn=compare_outputs_fn,
         sizes_explicit=sizes_explicit,
+        config_ref={"kind": "file", "path": str(resolved)},
+        problem_id=problem_id,
+        problem_slug=problem_slug,
+        official_constraints=official_constraints,
+        min_n=min_n,
+        official_max_n=official_max_n,
     )
+
+
+def parse_module_attr_ref(
+    target: str,
+) -> LoadedConfig | BenchmarkConfig | ProblemSpec:
+    """Resolve a '<module_or_file_path>:<attr>' reference to a config or spec object."""
+    if not isinstance(target, str) or ":" not in target:
+        raise ConfigValidationError(
+            f"Module attribute reference must be '<module_or_path>:<attr>', got {target!r}"
+        )
+    mod_or_path, attr_name = target.rsplit(":", 1)
+    if (
+        not mod_or_path
+        or not mod_or_path.strip()
+        or not attr_name
+        or not attr_name.isidentifier()
+    ):
+        raise ConfigValidationError(
+            f"Invalid module attribute reference {target!r}: "
+            "expected non-empty module/file path and valid identifier attribute"
+        )
+
+    candidate_path = Path(mod_or_path).expanduser()
+    if mod_or_path.endswith(".py") or candidate_path.is_file():
+        _, module = _load_module(
+            candidate_path,
+            kind="config_attr",
+            error_cls=ConfigValidationError,
+            inject_prelude=False,
+        )
+    else:
+        try:
+            module = importlib.import_module(mod_or_path)
+        except Exception as exc:
+            raise ConfigValidationError(
+                f"Failed to import module {mod_or_path!r} from target {target!r}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+
+    if not hasattr(module, attr_name):
+        raise ConfigValidationError(
+            f"Attribute {attr_name!r} not found in {mod_or_path!r} (target={target!r})"
+        )
+    obj = getattr(module, attr_name)
+
+    from leetbench.config_api import BenchmarkConfig
+    from leetbench.problems.spec import ProblemSpec
+
+    if not isinstance(obj, (LoadedConfig, BenchmarkConfig, ProblemSpec)):
+        raise ConfigValidationError(
+            f"Target {target!r} resolved to {type(obj).__name__}, expected "
+            f"LoadedConfig, BenchmarkConfig, or ProblemSpec"
+        )
+    return obj
+
+
+def _apply_loaded_config_overrides(
+    loaded: LoadedConfig,
+    *,
+    sizes: Sequence[int] | None,
+    strata: Sequence[str] | None,
+    source_desc: str,
+) -> LoadedConfig:
+    if sizes is not None:
+        final_sizes = _validate_sizes_seq(
+            sizes,
+            min_n=loaded.min_n,
+            label=f"'sizes' override ({source_desc})",
+        )
+        sizes_explicit = True
+    else:
+        final_sizes = _validate_sizes_seq(
+            loaded.sizes,
+            min_n=loaded.min_n,
+            label=f"sizes ({source_desc})",
+        )
+        sizes_explicit = loaded.sizes_explicit
+
+    if strata is not None:
+        final_strata = _validate_strata_override(
+            strata,
+            declared_strata=loaded.strata,
+            generate_arity=loaded.generate_arity,
+            source_desc=source_desc,
+        )
+    else:
+        final_strata = list(loaded.strata)
+
+    return dataclasses.replace(
+        loaded,
+        sizes=final_sizes,
+        strata=final_strata,
+        sizes_explicit=sizes_explicit,
+    )
+
+
+def _apply_unordered_to_loaded(
+    loaded: LoadedConfig,
+    unordered: bool,
+) -> LoadedConfig:
+    if not unordered:
+        return loaded
+    if loaded.compare_outputs_fn is not None:
+        return dataclasses.replace(loaded, unordered=True)
+    from leetbench.validators import (
+        compare_unordered_elements,
+        compare_unordered_lists_of_lists,
+    )
+
+    ret_norm = (loaded.return_type or "").strip().lower().replace(" ", "")
+    cmp_fn = (
+        compare_unordered_lists_of_lists
+        if ret_norm.startswith("list[list[")
+        else compare_unordered_elements
+    )
+    return dataclasses.replace(
+        loaded,
+        compare_outputs_fn=cmp_fn,
+        has_compare_outputs=True,
+        unordered=True,
+    )
+
+
+def load_preset_config(
+    ref: str | int,
+    *,
+    sizes: Sequence[int] | None = None,
+    strata: Sequence[str] | None = None,
+    offline: bool = False,
+    include_cases: bool = True,
+    unordered: bool = False,
+) -> LoadedConfig:
+    """Load a LoadedConfig from a Tier-1, Tier-2, or plugin problem reference."""
+    from leetbench.problems import get_problem
+
+    spec = get_problem(
+        ref,
+        offline=offline,
+        include_cases=include_cases,
+        unordered=unordered,
+    )
+    loaded = spec.to_loaded_config(sizes=sizes, strata=strata, unordered=unordered)
+    preset_ref: dict[str, Any] = {"kind": "preset", "problem": spec.slug}
+    if loaded.sizes_explicit:
+        preset_ref["sizes"] = list(loaded.sizes)
+    preset_ref["strata"] = list(loaded.strata)
+    if loaded.unordered:
+        preset_ref["unordered"] = True
+    if offline:
+        preset_ref["offline"] = True
+    loaded.config_ref = preset_ref
+    return loaded
+
+
+def load_config_ref(
+    ref: dict[str, Any],
+    *,
+    sizes: Sequence[int] | None = None,
+    strata: Sequence[str] | None = None,
+    include_cases: bool = True,
+    unordered: bool | None = None,
+    offline: bool | None = None,
+) -> LoadedConfig:
+    """Load a LoadedConfig from a tagged config_ref dictionary."""
+    if not isinstance(ref, dict):
+        raise ConfigValidationError(
+            f"config_ref must be a dict, got {type(ref).__name__}"
+        )
+
+    kind = ref.get("kind")
+    if kind not in {"file", "preset", "module", "template"}:
+        raise ConfigValidationError(
+            f"Unsupported config_ref kind {kind!r}; expected 'file', 'preset', 'module', or 'template'"
+        )
+
+    eff_sizes = sizes if sizes is not None else ref.get("sizes")
+    eff_strata = strata if strata is not None else ref.get("strata")
+    eff_unordered = bool(unordered if unordered is not None else ref.get("unordered", False))
+    eff_offline = bool(offline if offline is not None else ref.get("offline", False))
+    eff_include_cases = bool(include_cases and ref.get("include_cases", True))
+
+    if kind == "file":
+        path = ref.get("path")
+        if not isinstance(path, (str, Path)) or (
+            isinstance(path, str) and not path.strip()
+        ):
+            raise ConfigValidationError(
+                "config_ref with kind='file' requires a non-empty 'path'"
+            )
+        loaded = load_config(path, sizes=eff_sizes, strata=eff_strata)
+        loaded = _apply_unordered_to_loaded(loaded, eff_unordered)
+        if eff_unordered and loaded.config_ref is not None:
+            loaded.config_ref = {**loaded.config_ref, "unordered": True}
+        return loaded
+
+    if kind == "preset":
+        problem_ref = ref.get("problem")
+        if (
+            problem_ref is None
+            or isinstance(problem_ref, bool)
+            or not isinstance(problem_ref, (str, int))
+            or (isinstance(problem_ref, str) and not problem_ref.strip())
+        ):
+            raise ConfigValidationError(
+                "config_ref with kind='preset' requires a valid 'problem' reference"
+            )
+        return load_preset_config(
+            problem_ref,
+            sizes=eff_sizes,
+            strata=eff_strata,
+            offline=eff_offline,
+            include_cases=eff_include_cases,
+            unordered=eff_unordered,
+        )
+
+    if kind == "template":
+        template_name = ref.get("template")
+        if not isinstance(template_name, str) or not template_name.strip():
+            raise ConfigValidationError(
+                "config_ref with kind='template' requires a non-empty 'template' name"
+            )
+        from leetbench.templates import get_template, get_template_meta
+
+        meta = get_template_meta(template_name)
+        cfg = get_template(meta.name, unordered=eff_unordered)
+        loaded = _apply_loaded_config_overrides(
+            cfg.to_loaded_config(),
+            sizes=eff_sizes,
+            strata=eff_strata,
+            source_desc=f"template:{meta.name}",
+        )
+        loaded = dataclasses.replace(
+            loaded,
+            file_path=f"<template:{meta.name}>",
+            tier="template",
+            source="leetbench.templates",
+            unordered=eff_unordered,
+            param_types=meta.param_types,
+            return_type=meta.return_type,
+        )
+        tpl_ref: dict[str, Any] = {
+            "kind": "template",
+            "template": meta.name,
+            "sizes": list(loaded.sizes),
+            "strata": list(loaded.strata),
+            "unordered": eff_unordered,
+        }
+        loaded.config_ref = tpl_ref
+        return loaded
+
+    target = ref.get("target")
+    if not isinstance(target, str) or not target.strip():
+        raise ConfigValidationError(
+            "config_ref with kind='module' requires a non-empty 'target'"
+        )
+
+    obj = parse_module_attr_ref(target)
+    from leetbench.config_api import BenchmarkConfig
+    from leetbench.problems.spec import ProblemSpec
+
+    if isinstance(obj, ProblemSpec):
+        loaded = obj.to_loaded_config(
+            sizes=eff_sizes, strata=eff_strata, unordered=eff_unordered
+        )
+    elif isinstance(obj, BenchmarkConfig):
+        loaded = _apply_loaded_config_overrides(
+            obj.to_loaded_config(),
+            sizes=eff_sizes,
+            strata=eff_strata,
+            source_desc=target,
+        )
+        loaded = _apply_unordered_to_loaded(loaded, eff_unordered)
+    else:
+        loaded = _apply_loaded_config_overrides(
+            obj,
+            sizes=eff_sizes,
+            strata=eff_strata,
+            source_desc=target,
+        )
+        loaded = _apply_unordered_to_loaded(loaded, eff_unordered)
+
+    mod_ref: dict[str, Any] = {"kind": "module", "target": target}
+    if loaded.sizes_explicit:
+        mod_ref["sizes"] = list(loaded.sizes)
+    mod_ref["strata"] = list(loaded.strata)
+    if loaded.unordered:
+        mod_ref["unordered"] = True
+    loaded.config_ref = mod_ref
+    return loaded
 
 
 def validate_generator_compatibility(

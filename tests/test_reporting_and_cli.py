@@ -19,12 +19,15 @@ from leetbench.models import (
     MemoryStats,
     ProfileResult,
     RunResult,
+    ScalingResult,
     SizeMeasurement,
     SolutionInfo,
     TimingStats,
 )
 from leetbench.reporting import (
+    format_compare_compact,
     format_compare_report,
+    format_run_compact,
     format_run_report,
     resolve_color,
     to_json_dict,
@@ -777,3 +780,520 @@ def generate(n, rng, stratum):
     assert "Error:" in proc_missing_sol.stderr
     assert "Verify the file path exists" in proc_missing_sol.stderr
     assert "leetbench init" not in proc_missing_sol.stderr
+
+
+# ---------------------------------------------------------------------------
+# Compact output mode (--compact / -c)
+# ---------------------------------------------------------------------------
+
+
+def _mk_sol_info(path: str = "sol.py", method: str = "solve") -> SolutionInfo:
+    return SolutionInfo(
+        file_path=path,
+        class_name="Solution",
+        method_name=method,
+        param_names=["s"],
+        min_args=1,
+        max_args=1,
+        has_varargs=False,
+        annotations={"s": "str", "return": "list[str]"},
+    )
+
+
+def _mk_timing(median_ns: float) -> TimingStats:
+    return TimingStats(
+        samples=15,
+        median_ns=median_ns,
+        iqr_ns=median_ns * 0.05,
+        q25_ns=median_ns * 0.975,
+        q75_ns=median_ns * 1.025,
+        min_ns=median_ns * 0.9,
+        max_ns=median_ns * 1.15,
+        p95_ns=median_ns * 1.1,
+        raw_ns=[median_ns] * 15,
+        inner_reps=10,
+    )
+
+
+def _mk_mem(peak_bytes: int, *, measured: bool = True) -> MemoryStats:
+    return MemoryStats(
+        measured=measured,
+        current_bytes=peak_bytes // 2 if measured else 0,
+        peak_bytes=peak_bytes if measured else 0,
+        note="tracemalloc",
+    )
+
+
+def _mk_scaling(
+    stratum: str,
+    classification: str,
+    *,
+    is_inconclusive: bool = False,
+    support: float | None = None,
+) -> ScalingResult:
+    return ScalingResult(
+        stratum=stratum,
+        classification="inconclusive" if is_inconclusive else classification,
+        is_inconclusive=is_inconclusive,
+        reason="test",
+        sizes_used=[10, 20, 40, 80],
+        medians_ns=[100.0, 200.0, 400.0, 800.0],
+        best_fit=None,
+        runner_up=None,
+        candidates=[],
+        disclaimer="disclaimer",
+        bootstrap_support=support,
+        bootstrap_distribution={"O(N)": 0.96, "O(N log N)": 0.04} if support else None,
+    )
+
+
+def _mk_compare_result(
+    *,
+    passed: bool = True,
+    cases_checked: int = 54,
+    overall_winner: str = "A",
+    overall_speedup: float | None = 1.15,
+    aa_noise_floor: float | None = 0.097,
+    entries: list[ComparisonEntry] | None = None,
+    scaling_a: list[ScalingResult] | None = None,
+    scaling_b: list[ScalingResult] | None = None,
+    strata: list[str] | None = None,
+    sizes: list[int] | None = None,
+) -> CompareResult:
+    eff_strata = strata if strata is not None else ["mixed", "all_letters", "all_digits"]
+    eff_sizes = sizes if sizes is not None else [2, 4, 6, 8, 10, 12]
+    if entries is None:
+        entries = []
+        for idx, sz in enumerate(eff_sizes):
+            ratio_m = 1.12 + idx * 0.022
+            entries.append(
+                ComparisonEntry(
+                    size=sz,
+                    stratum="mixed",
+                    stats_a=_mk_timing(1000.0),
+                    stats_b=_mk_timing(1000.0 * ratio_m),
+                    memory_a=_mk_mem(10_000),
+                    memory_b=_mk_mem(10_200),
+                    speedup_a_over_b=ratio_m,
+                    faster="A",
+                    statistically_meaningful=True,
+                    note="ok",
+                    ratio_a_over_b=1.0 / ratio_m,
+                    ci_low_a_over_b=0.80,
+                    ci_high_a_over_b=0.92,
+                    noise_floor=0.097,
+                )
+            )
+            ratio_l = 1.16 + idx * 0.016
+            entries.append(
+                ComparisonEntry(
+                    size=sz,
+                    stratum="all_letters",
+                    stats_a=_mk_timing(1000.0),
+                    stats_b=_mk_timing(1000.0 * ratio_l),
+                    memory_a=_mk_mem(10_000),
+                    memory_b=_mk_mem(10_200),
+                    speedup_a_over_b=ratio_l,
+                    faster="A",
+                    statistically_meaningful=True,
+                    note="ok",
+                    ratio_a_over_b=1.0 / ratio_l,
+                    ci_low_a_over_b=0.78,
+                    ci_high_a_over_b=0.90,
+                    noise_floor=0.097,
+                )
+            )
+            ratio_d = 1.04 + idx * 0.008
+            entries.append(
+                ComparisonEntry(
+                    size=sz,
+                    stratum="all_digits",
+                    stats_a=_mk_timing(1000.0),
+                    stats_b=_mk_timing(1000.0 * ratio_d),
+                    memory_a=_mk_mem(10_000),
+                    memory_b=_mk_mem(10_200),
+                    speedup_a_over_b=ratio_d,
+                    faster="inconclusive",
+                    statistically_meaningful=False,
+                    note="within noise floor",
+                    ratio_a_over_b=1.0 / ratio_d,
+                    ci_low_a_over_b=0.94,
+                    ci_high_a_over_b=1.02,
+                    noise_floor=0.097,
+                )
+            )
+    if scaling_a is None:
+        scaling_a = [
+            _mk_scaling("mixed", "inconclusive", is_inconclusive=True),
+            _mk_scaling("all_letters", "inconclusive", is_inconclusive=True),
+            _mk_scaling("all_digits", "O(N)", support=0.96),
+        ]
+    if scaling_b is None:
+        scaling_b = [
+            _mk_scaling("mixed", "inconclusive", is_inconclusive=True),
+            _mk_scaling("all_letters", "inconclusive", is_inconclusive=True),
+            _mk_scaling("all_digits", "O(N)", support=0.96),
+        ]
+    cfg = ConfigSummary(
+        file_path="config.py",
+        sizes=eff_sizes,
+        strata=eff_strata,
+        samples=15,
+        warmup=3,
+        seed=42,
+        timeout_s=10.0,
+        has_validate=True,
+        has_compare_outputs=True,
+        input_type="string",
+    )
+    return CompareResult(
+        solution_a=_mk_sol_info("fast.py"),
+        solution_b=_mk_sol_info("solution.py"),
+        config=cfg,
+        differential=DifferentialCheckResult(
+            passed=passed,
+            cases_checked=cases_checked,
+            used_custom_comparator=True,
+            used_validator=True,
+            mismatch=None,
+        ),
+        comparisons=entries,
+        scaling_a=scaling_a,
+        scaling_b=scaling_b,
+        diagnostics_a=[],
+        diagnostics_b=[],
+        diagnostics_note=DIAGNOSTICS_NOTE,
+        profile_a=ProfileResult(False, None, None, 0.0, []),
+        profile_b=ProfileResult(False, None, None, 0.0, []),
+        overall_winner=overall_winner,
+        overall_speedup=overall_speedup,
+        conclusions=["Sample conclusion"],
+        aa_noise_floor=aa_noise_floor,
+    )
+
+
+def test_format_compare_compact_a_wins_and_omits_verbose_details() -> None:
+    res = _mk_compare_result()
+    out = format_compare_compact(res, color=False, width=80)
+    assert "CORRECTNESS" in out and "PASS (54/54 cases)" in out
+    assert "WINNER" in out and "A — 1.15x faster overall" in out
+    assert "NOISE FLOOR" in out and "9.7%" in out
+    assert "Performance by input type" in out
+    assert "mixed" in out and "1.12–1.23x faster" in out and "A wins 6/6" in out
+    assert "all_letters" in out and "1.16–1.24x faster" in out and "A wins 6/6" in out
+    assert "all_digits" in out and "1.04–1.08x (trend: A)" in out and "Inconclusive" in out
+    assert "SCALING" in out
+    assert "O(N) · 96% support" in out
+    assert "Memory" in out and "Similar" in out
+    assert "Run without --compact for the full report." in out
+    # Must omit verbose diagnostics/stats
+    for forbidden in (
+        "IQR",
+        "p95",
+        "95% CI",
+        "Opcodes",
+        "cProfile",
+        "NRMSE",
+        "BIC",
+        "R²",
+        "bootstrap",
+        "\x1b[",
+    ):
+        assert forbidden.lower() not in out.lower(), f"unexpected {forbidden!r} in:\n{out}"
+    assert not re.search(r"\bAST\b", out)
+
+
+def test_format_compare_compact_b_wins_inconclusive_mixed_and_memory() -> None:
+    # B wins with B using less memory
+    b_entries = [
+        ComparisonEntry(
+            size=sz,
+            stratum="random",
+            stats_a=_mk_timing(2000.0),
+            stats_b=_mk_timing(1000.0),
+            memory_a=_mk_mem(40_000),
+            memory_b=_mk_mem(10_000),
+            speedup_a_over_b=0.5,
+            faster="B",
+            statistically_meaningful=True,
+            note="B faster",
+        )
+        for sz in (100, 200)
+    ]
+    res_b = _mk_compare_result(
+        overall_winner="B",
+        overall_speedup=0.5,
+        entries=b_entries,
+        strata=["random"],
+        sizes=[100, 200],
+        scaling_a=[_mk_scaling("random", "O(N^2)", support=0.99)],
+        scaling_b=[_mk_scaling("random", "O(N)", support=0.95)],
+    )
+    out_b = format_compare_compact(res_b, color=False)
+    assert "B — 2.00x faster overall" in out_b
+    assert "2.00x faster" in out_b
+    assert "B wins 2/2" in out_b
+    assert "A: O(N^2) · 99% support  |  B: O(N) · 95% support" in out_b
+    assert "B uses less" in out_b
+
+    # Inconclusive overall + A uses less memory + single size
+    inc_entries = [
+        ComparisonEntry(
+            size=50,
+            stratum="single",
+            stats_a=_mk_timing(1000.0),
+            stats_b=_mk_timing(1020.0),
+            memory_a=_mk_mem(1_000),
+            memory_b=_mk_mem(25_000),
+            speedup_a_over_b=1.02,
+            faster="inconclusive",
+            statistically_meaningful=False,
+            note="noise",
+        )
+    ]
+    res_inc = _mk_compare_result(
+        overall_winner="inconclusive",
+        overall_speedup=None,
+        entries=inc_entries,
+        strata=["single"],
+        sizes=[50],
+        scaling_a=[],
+        scaling_b=[],
+    )
+    out_inc = format_compare_compact(res_inc, color=False)
+    assert "WINNER" in out_inc and "Inconclusive" in out_inc
+    assert "1.02x (trend: A)" in out_inc
+    assert "A uses less" in out_inc
+    assert "Not available" in out_inc
+
+    # Mixed stratum verdicts
+    mix_entries = [
+        ComparisonEntry(
+            size=10,
+            stratum="s1",
+            stats_a=_mk_timing(1000.0),
+            stats_b=_mk_timing(2000.0),
+            memory_a=_mk_mem(5000),
+            memory_b=_mk_mem(5100),
+            speedup_a_over_b=2.0,
+            faster="A",
+            statistically_meaningful=True,
+            note="A",
+        ),
+        ComparisonEntry(
+            size=100,
+            stratum="s1",
+            stats_a=_mk_timing(2000.0),
+            stats_b=_mk_timing(1000.0),
+            memory_a=_mk_mem(5000),
+            memory_b=_mk_mem(5100),
+            speedup_a_over_b=0.5,
+            faster="B",
+            statistically_meaningful=True,
+            note="B",
+        ),
+    ]
+    res_mix = _mk_compare_result(
+        overall_winner="mixed",
+        overall_speedup=None,
+        entries=mix_entries,
+        strata=["s1"],
+        sizes=[10, 100],
+        scaling_a=[_mk_scaling("s1", "O(N)")],
+        scaling_b=[_mk_scaling("s1", "O(N)")],
+    )
+    out_mix = format_compare_compact(res_mix, color=False)
+    assert "Mixed (no consistent winner)" in out_mix
+    assert "Mixed (1A/1B of 2)" in out_mix
+    assert "2.00x B – 2.00x A" in out_mix
+    assert "Similar" in out_mix
+
+
+def test_format_compare_compact_correctness_failure_and_missing_data() -> None:
+    res_fail = _mk_compare_result(
+        passed=False,
+        cases_checked=12,
+        overall_winner="A",
+        overall_speedup=3.5,
+    )
+    out_fail = format_compare_compact(res_fail, color=True, width=40)
+    plain_fail = _ANSI_RE.sub("", out_fail)
+    assert "FAIL (12 case(s) checked)" in plain_fail
+    assert "Withheld (correctness failed)" in plain_fail
+    assert "3.50x" not in plain_fail
+    assert "A wins" not in plain_fail
+    assert "Memory        Withheld" in plain_fail
+    assert "\x1b[" in out_fail
+
+    # Missing memory, scaling, noise floor, and empty comparisons
+    res_empty = _mk_compare_result(
+        overall_winner="inconclusive",
+        overall_speedup=None,
+        aa_noise_floor=None,
+        entries=[],
+        scaling_a=[],
+        scaling_b=[],
+        strata=[],
+        sizes=[],
+    )
+    out_empty = format_compare_compact(res_empty, color=False)
+    assert "NOISE FLOOR   n/a" in out_empty
+    assert "Memory        Not available" in out_empty
+    assert "Not available" in out_empty
+
+    # Unmeasured memory entries
+    unmeasured = [
+        ComparisonEntry(
+            size=10,
+            stratum="random",
+            stats_a=_mk_timing(1000.0),
+            stats_b=_mk_timing(1000.0),
+            memory_a=_mk_mem(0, measured=False),
+            memory_b=_mk_mem(0, measured=False),
+            speedup_a_over_b=1.0,
+            faster="inconclusive",
+            statistically_meaningful=False,
+            note="tie",
+        )
+    ]
+    res_unm = _mk_compare_result(
+        overall_winner="inconclusive",
+        overall_speedup=None,
+        entries=unmeasured,
+        strata=["random"],
+        sizes=[10],
+    )
+    out_unm = format_compare_compact(res_unm, color=False)
+    assert "Memory        Not available" in out_unm
+    assert "~1.00x (no clear edge)" in out_unm
+
+
+def test_format_run_compact_variants() -> None:
+    cfg = ConfigSummary(
+        file_path="config.py",
+        sizes=[10, 20, 40, 80],
+        strata=["random", "degenerate"],
+        samples=10,
+        warmup=2,
+        seed=42,
+        timeout_s=5.0,
+        has_validate=True,
+        has_compare_outputs=False,
+        input_type="list",
+    )
+    run_ok = RunResult(
+        solution=_mk_sol_info("sol.py", "solve"),
+        config=cfg,
+        validation_passed=True,
+        cases_validated=24,
+        measurements=[
+            SizeMeasurement(10, "random", _mk_timing(1000.0), _mk_mem(2048)),
+            SizeMeasurement(80, "degenerate", _mk_timing(4000.0), _mk_mem(8192)),
+        ],
+        scaling=[
+            _mk_scaling("random", "inconclusive", is_inconclusive=True),
+            _mk_scaling("degenerate", "O(N)", support=0.96),
+        ],
+        diagnostics=[],
+        diagnostics_note=DIAGNOSTICS_NOTE,
+        profile=ProfileResult(False, None, None, 0.0, []),
+        conclusions=["ok"],
+    )
+    out_ok = format_run_compact(run_ok, color=False)
+    assert "PASS (24/24 cases)" in out_ok
+    assert "Scaling by input type" in out_ok
+    assert "O(N) · 96% support" in out_ok
+    assert "Peak 8.00 KiB" in out_ok
+    assert "Run without --compact for the full report." in out_ok
+
+    run_fail = RunResult(
+        solution=_mk_sol_info("sol.py", "solve"),
+        config=cfg,
+        validation_passed=False,
+        cases_validated=3,
+        measurements=[],
+        scaling=[],
+        diagnostics=[],
+        diagnostics_note=DIAGNOSTICS_NOTE,
+        profile=ProfileResult(False, None, None, 0.0, []),
+        conclusions=[],
+    )
+    out_fail = format_run_compact(run_fail, color=False)
+    assert "FAIL (3 case(s) checked)" in out_fail
+    assert "Withheld (correctness failed)" in out_fail
+    assert "Not available" in out_fail
+
+
+def test_cli_compact_and_short_alias_preserve_default_and_json(tmp_path: Path) -> None:
+    sol_a = _write_py(
+        tmp_path,
+        "sol_a.py",
+        "class Solution:\n    def solve(self, nums: list[int]) -> int:\n        return sum(nums)\n",
+    )
+    sol_b = _write_py(
+        tmp_path,
+        "sol_b.py",
+        "class Solution:\n    def solve(self, nums: list[int]) -> int:\n        t = 0\n        for x in nums:\n            t += x\n        return t\n",
+    )
+    cfg = _write_py(
+        tmp_path,
+        "config.py",
+        """
+from leetbench.generators import gen_list
+SIZES = [20, 40, 80, 160]
+STRATA = ["random", "sorted"]
+def generate(n, rng, stratum):
+    return (gen_list(n, rng, stratum),)
+def validate(inputs, output):
+    return output == sum(inputs[0])
+""",
+    )
+
+    # Compare: --compact and -c produce compact report; default keeps 5-section full report
+    proc_full = _run_cli(
+        ["compare", str(sol_a), str(sol_b), "--config", str(cfg), "--samples", "5", "--warmup", "1", "--no-profile", "--no-color"]
+    )
+    assert proc_full.returncode == 0, proc_full.stderr
+    for section in REQUIRED_SECTIONS:
+        assert section in proc_full.stdout
+
+    for flag in ("--compact", "-c"):
+        proc_cmp = _run_cli(
+            ["compare", str(sol_a), str(sol_b), "--config", str(cfg), "--samples", "5", "--warmup", "1", "--no-profile", "--no-color", flag]
+        )
+        assert proc_cmp.returncode == 0, proc_cmp.stderr
+        assert "CORRECTNESS" in proc_cmp.stdout
+        assert "WINNER" in proc_cmp.stdout
+        assert "NOISE FLOOR" in proc_cmp.stdout
+        assert "Performance by input type" in proc_cmp.stdout
+        assert "SCALING" in proc_cmp.stdout
+        assert "Memory" in proc_cmp.stdout
+        assert "Run without --compact for the full report." in proc_cmp.stdout
+        assert "1. Overview" not in proc_cmp.stdout
+        assert "4. Code diagnostics" not in proc_cmp.stdout
+        assert not _ANSI_RE.search(proc_cmp.stdout)
+
+    # Run: --compact and -c work; --compact with --json still emits JSON
+    proc_run_full = _run_cli(
+        ["run", str(sol_a), "--config", str(cfg), "--samples", "5", "--warmup", "1", "--no-profile", "--no-color"]
+    )
+    assert proc_run_full.returncode == 0, proc_run_full.stderr
+    for section in REQUIRED_SECTIONS:
+        assert section in proc_run_full.stdout
+
+    for flag in ("--compact", "-c"):
+        proc_run_c = _run_cli(
+            ["run", str(sol_a), "--config", str(cfg), "--samples", "5", "--warmup", "1", "--no-profile", "--no-color", flag]
+        )
+        assert proc_run_c.returncode == 0, proc_run_c.stderr
+        assert "CORRECTNESS" in proc_run_c.stdout
+        assert "Scaling by input type" in proc_run_c.stdout
+        assert "1. Overview" not in proc_run_c.stdout
+
+    proc_json = _run_cli(
+        ["compare", str(sol_a), str(sol_b), "--config", str(cfg), "--samples", "5", "--warmup", "1", "--no-profile", "--compact", "--json"]
+    )
+    assert proc_json.returncode == 0, proc_json.stderr
+    payload = json.loads(proc_json.stdout)
+    assert payload["report_type"] == "compare"
+    assert payload["differential"]["passed"] is True

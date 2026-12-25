@@ -2,7 +2,7 @@
 
 A local, standard-library-first scientific benchmarking CLI and Python API for Python LeetCode solutions on **macOS (Apple Silicon)** (Python `>= 3.10`).
 
-LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `config.py` input generator, verify correctness across stratified inputs, measure isolated execution times and Python allocations, fit empirical scaling models, inspect static AST anti-patterns and `cProfile` hotspots, and compare two implementations head-to-head.
+LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `config.py` input generator (or benchmark directly against 26 curated Tier-1 presets, 2,840+ Tier-2 open-licensed dataset presets via `-p/--problem`, or 17 Tier-3 stratified templates via `--template`), verify correctness across stratified inputs, measure isolated execution times and Python allocations, fit empirical scaling models, inspect static AST anti-patterns and `cProfile` hotspots, and compare two implementations head-to-head.
 
 ---
 
@@ -10,7 +10,11 @@ LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `co
 
 ### What LeetBench Does
 - **Zero-edit `Solution` discovery**: Loads a `Solution` class and resolves its public method automatically (or via `--method`), providing standard LeetCode convenience imports (`ListNode`, `TreeNode`, `GraphNode`, `List`, `Dict`, `deque`, `heapq`, etc.) without masking your own definitions.
-- **Stratified, deterministic input generation**: Supports built-in generators (`gen_list`, `gen_linked_list`, `gen_binary_tree`, `gen_bst`, `gen_graph`, `gen_matrix`) across strata such as `random`, `sorted`, `reverse_sorted`, `repeated`, `degenerate`, and `adversarial`.
+- **Three-Tier Problem & Template Coverage (zero-network startup, lazy)**:
+  - **Tier 1 (Curated)**: 26 curated presets (including Blind 75 / NeetCode 150 / Grind 75 / Top Interview 150 plus `#784 letter-case-permutation`) with zero-network N-parameterized generators, exact LeetCode constraints, and semantic validators/comparators.
+  - **Tier 2 (Dataset)**: 2,840+ additional Python problems backed by the open-licensed `newfacade/LeetCodeDataset` (`Apache-2.0`). Bundled metadata works offline (`problems list`, `problems show --offline`), while static test cases and schemas are cached lazily on demand in SQLite (`leetbench problems sync`, `--offline`, `--unordered`, or `LEETBENCH_DATASET_DIR` for air-gapped runs).
+  - **Tier 3 (Templates)**: 17 reusable stratified templates (`array`, `array-target`, `string-exp`, `tree`, `graph-dag`, etc.) via `--template <name>` and `leetbench templates list` for any unlisted or newly released problem.
+- **Stratified, deterministic input generation**: Supports built-in generators (`gen_list`, `gen_unique_sorted_list`, `gen_rotated_sorted_list`, `gen_string`, `gen_string_list`, `gen_parens_string`, `gen_intervals`, `gen_dag_edges`, `gen_char_grid`, `gen_linked_list`, `gen_binary_tree`, `gen_bst`, `gen_graph`, `gen_matrix`) and `STRATA_GENERATORS` across strata such as `random`, `sorted`, `reverse_sorted`, `repeated`, `degenerate`, and `adversarial`.
 - **Clean measurement hygiene**: Separates input generation, deep cloning (`clone_value`), `gc.collect()`, validation, `tracemalloc`, `cProfile`, and opcode tracing from the timed execution window. Calibrated inner-batch repetition (`~1 ms` per sample) pre-builds fresh `Solution()` instances and cloned arguments outside the timed loop with GC disabled only inside the timed window.
 - **Bootstrap statistics & A/A noise calibration**: Resamples per-size timing distributions to surface scaling uncertainty, computes a bootstrap 95% confidence interval on the ratio of medians (`A / B`), and calibrates a live A/A noise floor so noisy cells do not trigger false winners.
 - **Supplementary Python opcode counting**: Runs a separate, deterministically verified `sys.settrace` (`f_trace_opcodes`) pass over solution-file frames across two agreeing runs to complement wall-clock measurements.
@@ -58,15 +62,34 @@ python3 -m pytest -v
 
 ## 3. CLI Usage
 
-### `leetbench init`
-Scaffold a ready-to-edit `config.py` and sample `solution.py` template in the current directory (or target `directory`):
+### `leetbench problems` & `leetbench templates`
+Browse and inspect Tier-1 curated presets, Tier-2 dataset presets, and Tier-3 reusable templates without downloading datasets at browse time:
 
 ```bash
-leetbench init [directory] [--force] [--solution-name solution.py] [--no-color]
+leetbench problems list [--tier {all,curated,dataset}] [--difficulty {easy,medium,hard}] [--search QUERY] [--limit N] [--tag TAG] [--list LIST] [--kind KIND] [--json] [--no-color]
+leetbench problems show <ref> [--offline] [--json] [--no-color]
+leetbench problems sync [--split {all,train,test}] [--force] [--no-color]
+leetbench templates list [--json] [--no-color]
+```
+
+- `problems list`: Filter by `--tier` (`all` default, `curated`, `dataset`), `--difficulty`, `--search`, `--limit`, `--tag`, `--list` (`blind-75`, `neetcode-150`, `grind-75`, `top-interview-150`), or `--kind`.
+- `problems show <ref>`: Accepts problem ID (`1`, `#1`, `lc1`), slug (`two-sum`), alias (`twoSum`), or LeetCode URL (`https://leetcode.com/problems/two-sum/`). For Tier-2 dataset problems, displays bundled signature metadata and local SQLite cache status without triggering downloads (`--offline` supported).
+- `problems sync`: Pre-warm the local SQLite dataset cache (`LEETBENCH_CACHE_DIR` / `XDG_CACHE_HOME`) from HuggingFace or a local `LEETBENCH_DATASET_DIR` directory.
+- `templates list`: List all 17 built-in Tier-3 stratified input templates for unlisted problems.
+
+### `leetbench init`
+Scaffold a ready-to-edit `config.py` and sample `solution.py` template (from a Tier-1/Tier-2 preset via `-p/--problem`, or a Tier-3 template via `--template`):
+
+```bash
+leetbench init [directory] [-p REF | --template NAME] [--standalone] [--offline] [--force] [--solution-name solution.py] [--no-color]
 ```
 
 Options:
 - `directory`: Target directory to scaffold into (defaults to `.`).
+- `-p`, `--problem REF`: Problem ID, slug, alias, or LeetCode URL (mutually exclusive with `--template`). Emits a thin wrapper importing `get_problem()` by default, plus a typed `Solution` stub.
+- `--template NAME`: Tier-3 reusable template name (mutually exclusive with `-p/--problem`).
+- `--standalone`: With `-p/--problem` or `--template`, emit a self-contained `config.py` without importing `leetbench.problems`.
+- `--offline`: With `-p/--problem`, require locally cached Tier-2 dataset splits.
 - `--solution-name NAME`: Filename for the generated sample solution (default: `solution.py`).
 - `--force`: Overwrite existing `config.py` / solution files (otherwise existing files are preserved, and exiting with code `2` if all targets already exist).
 - `--no-color`: Disable ANSI color styling.
@@ -75,12 +98,18 @@ Options:
 Benchmark a single `Solution` implementation:
 
 ```bash
-leetbench run <solution.py> [--config <config.py>] [OPTIONS]
+leetbench run <solution.py> [--config <config.py> | -p <ref> | --template <name>] [OPTIONS]
 ```
 
 Options:
-- `--config PATH` *(optional)*: Path to the benchmark `config.py`. When omitted, LeetBench automatically discovers `config.py` near the solution file(s) or current working directory (walking up to the repository root).
-- `--method NAME`: Explicit `Solution` method name (required if `Solution` defines multiple public methods).
+- `-p`, `--problem REF`: Tier-1 or Tier-2 preset ID, slug, alias, or LeetCode URL (mutually exclusive with `--config` and `--template`).
+- `--template NAME`: Tier-3 reusable stratified input template (mutually exclusive with `--config` and `-p/--problem`).
+- `--config PATH` *(optional)*: Path to the benchmark `config.py`. Resolution order is `--config` / `-p/--problem` / `--template` -> auto-discovered nearby `config.py` -> exit code `2`.
+- `--unordered`: Compare list outputs ignoring element ordering (for "any order" problems).
+- `--offline`: Require locally cached Tier-2 dataset splits; fail fast instead of downloading.
+- `--method NAME`: Explicit `Solution` method name (defaults to `spec.method` when `-p/--problem` is used and `--method` is omitted; otherwise required if `Solution` defines multiple public methods).
+- `--sizes SIZES`: Comma-separated positive unique integers (e.g., `100,500,2000`). Enforces `s >= min_n` (`ConfigValidationError`, exit `3`) and warns on `stderr` if any `s > official_max_n`.
+- `--recursion-limit INT`: Opt-in worker `sys.setrecursionlimit` override (`>= 50`). Recursive-prone presets cap `default_sizes` at `<= 750` out of the box; pass `--recursion-limit` when benchmarking larger recursive `--sizes`.
 - `--samples INT`: Timed samples per `(size, stratum)` (default: `15`, must be `>= 1`).
 - `--warmup INT`: Untimed warmup iterations per `(size, stratum)` (default: `3`, must be `>= 0`).
 - `--seed INT`: Base deterministic RNG seed (default: `42`).
@@ -97,20 +126,20 @@ Options:
 Differentially test and benchmark two `Solution` implementations head-to-head:
 
 ```bash
-leetbench compare <solution_a.py> <solution_b.py> [--config <config.py>] [OPTIONS]
+leetbench compare <solution_a.py> <solution_b.py> [--config <config.py> | -p <ref>] [OPTIONS]
 ```
 
-Options include all `run` options plus:
-- `--method NAME`: Explicit method name for both Solution A and Solution B (unless overridden).
-- `--method-a NAME`: Explicit method name for Solution A.
-- `--method-b NAME`: Explicit method name for Solution B.
+Options include all `run` options (`-p/--problem`, `--config`, `--sizes`, `--recursion-limit`, etc.) plus:
+- `--method NAME`: Explicit method name for both Solution A and Solution B (defaults to `spec.method` when `-p/--problem` is used and omitted).
+- `--method-a NAME`: Explicit method name for Solution A (defaults to `--method` or `spec.method`).
+- `--method-b NAME`: Explicit method name for Solution B (defaults to `--method` or `spec.method`).
 
 ### Exit Codes
 | Code | Meaning |
 |---:|---|
 | `0` | Completed cleanly (including when scaling or comparison winner is `"inconclusive"`). |
 | `1` | Unexpected internal error. |
-| `2` | Invalid CLI arguments, missing files, missing auto-discovered `config.py`, `init` refusal without `--force`, or invalid numeric flags (`--samples < 1`, `--warmup < 0`, `--timeout <= 0`). |
+| `2` | Invalid CLI arguments, missing files, unknown `-p/--problem` ref, mutually exclusive `--config` + `-p`, missing auto-discovered `config.py`, `init` refusal without `--force`, or invalid `--sizes`/`--recursion-limit`/`--samples`/`--warmup`/`--timeout`. |
 | `3` | `ConfigValidationError` (invalid `SIZES`, bad `generate`, arity mismatch, non-tuple return). |
 | `4` | `SolutionDiscoveryError` (missing `Solution`, ambiguous methods without `--method`, missing requested method). |
 | `5` | `DifferentialMismatchError` (`solution_a` and `solution_b` disagree, or `validate` failed). |
@@ -135,14 +164,63 @@ A benchmark configuration file is a standard Python module exporting:
 - `compare_outputs(orig_inputs, out_a, out_b)` or `compare_outputs(orig_inputs, out_a, final_a, out_b, final_b)` *(optional)*:
   - Custom equivalence rule when multiple valid outputs exist for the same input.
 
-### Built-in Generators (`leetbench.generators`)
+### Built-in Generators, Strata, & Validators (`leetbench.generators`, `leetbench.validators`)
 All built-in generators are deterministic given `(n, rng, stratum)`:
 - `gen_list(n, rng, stratum="random", *, low=0, high=None) -> list[int]`
-- `gen_linked_list(n, rng, stratum="random", *, cycle=False) -> ListNode | None`
-- `gen_binary_tree(n, rng, stratum="random") -> TreeNode | None`
+- `gen_unique_sorted_list(n, rng, stratum="random", *, low=-10_000, high=10_000) -> list[int]`
+- `gen_rotated_sorted_list(n, rng, stratum="random", *, low=-10_000, high=10_000) -> list[int]`
+- `gen_string(n, rng, stratum="random", *, alphabet="abcdefghijklmnopqrstuvwxyz") -> str`
+- `gen_string_list(n, rng, stratum="random", *, word_len=5, alphabet="abc") -> list[str]`
+- `gen_parens_string(n, rng, stratum="random") -> str`
+- `gen_intervals(n, rng, stratum="random", *, low=0, high=None) -> list[list[int]]`
+- `gen_dag_edges(n, rng, stratum="random", *, edge_factor=2, max_edges=None) -> list[list[int]]`
+- `gen_char_grid(n, rng, stratum="random", *, chars=("0", "1"), fill_prob=0.45, max_dim=300) -> list[list[str]]`
+- `gen_linked_list(n, rng, stratum="random", *, cycle=False, low=0, high=None) -> ListNode | None`
+- `gen_binary_tree(n, rng, stratum="random", *, low=0, high=None) -> TreeNode | None`
 - `gen_bst(n, rng, stratum="random") -> TreeNode | None`
 - `gen_graph(n, rng, stratum="random", *, directed=False, edge_factor=2) -> list[list[int]]`
 - `gen_matrix(n, rng, stratum="random", *, low=0, high=100) -> list[list[int]]`
+- `STRATA_GENERATORS`: Named generator dictionary (e.g., `"list.random"`, `"list.adversarial"`, `"bst.skewed"`, `"graph.dag"`, `"char_grid.random"`) for declarative custom strata.
+- `leetbench.validators`: Reusable 2-arg/3-arg validators and 3-arg/5-arg comparators (e.g., `validate_two_sum`, `validate_three_sum`, `compare_three_sum`, `validate_in_place_unique_prefix`, `compare_in_place_unique_prefix`, `validate_topological_order`, `compare_topological_order`, `compare_unordered_lists_of_lists`).
+
+### Custom Config & Strata Builder API (`BenchmarkConfig`, `Stratum`)
+Programmatically build, customize, export, and execute benchmark configs in isolated subprocesses:
+
+```python
+from leetbench import BenchmarkConfig, Stratum, run_benchmark
+from leetbench.validators import validate_two_sum
+
+# 1. Start from a curated preset and customize sizes/strata
+cfg = (
+    BenchmarkConfig.from_preset("two-sum")
+    .with_sizes([100, 300, 900, 2700])
+    .with_strata([
+        "random",
+        Stratum(name="sparse_sorted", generator="list.sorted"),
+    ])
+)
+cfg.write_config("/tmp/custom_two_sum_config.py", standalone=True)
+
+# 2. Or build from scratch with STRATA_GENERATORS or top-level functions
+custom_cfg = BenchmarkConfig.from_strata(
+    {"random": "list.random", "sorted": "list.sorted"},
+    sizes=[100, 400, 1600, 6400],
+    input_type="integer_list",
+)
+# Export config.py text or run directly in an isolated worker subprocess
+config_source = custom_cfg.to_config_py()
+res = run_benchmark("solution.py", custom_cfg, samples=10)
+```
+
+> **Note:** Custom callables passed to `Stratum`, `.with_validate()`, or `.with_compare_outputs()` must be `STRATA_GENERATORS` keys, `leetbench.*`/stdlib imports, or top-level functions defined in a file-backed module (lambdas and local closures fail fast with `ConfigValidationError`).
+
+### Presets & Templates API (`leetbench.problems`, `leetbench.templates`, `leetbench.datasets`)
+- `list_problems(tag=None, list_name=None, kind=None, tier=None, difficulty=None, search=None) -> list[ProblemMeta]`
+- `resolve_problem_ref(ref) -> ProblemMeta`
+- `parse_leetcode_url(url) -> str | None`
+- `get_problem(ref, *, fetch_dataset=True, offline=False, include_cases=True, unordered=False) -> ProblemSpec`
+- `sync_dataset_cache(splits=("train", "test"), force=False)` & `is_split_cached(split)`
+- `list_templates() -> list[TemplateMeta]` & `get_template(name, *, unordered=False) -> BenchmarkConfig`
 
 ### LeetCode Structures & Helpers (`leetbench.structures`)
 - `ListNode(val=0, next=None)` with `list_to_linked_list(values, *, cycle_pos=-1)` and `linked_list_to_list(head)`
@@ -165,14 +243,16 @@ from leetbench import (
     to_json_dict,
 )
 
-# Single-solution benchmark
+# Single-solution benchmark (explicit config or preset ref)
 run_res = run_benchmark(
     "examples/02_quadratic_vs_linear/linear_two_sum.py",
-    "examples/02_quadratic_vs_linear/config.py",
+    "examples/02_quadratic_vs_linear/config.py",  # or "preset:two-sum" / get_problem("two-sum")
     samples=15,
     warmup=3,
     seed=42,
     timeout=10.0,
+    sizes=[250, 500, 1000, 2000],
+    recursion_limit=None,
     profile=True,
 )
 print(format_run_report(run_res))
@@ -221,9 +301,10 @@ Top-level keys:
 
 ## 7. Copy-Pasteable End-to-End Examples
 
-All four examples live under `examples/` and run cleanly out of the box:
+All four examples live under `examples/` and align with official LeetCode problem constraints (including `OFFICIAL_CONSTRAINTS`, `MIN_N`, and `OFFICIAL_MAX_N` metadata):
 
 ### Example 1: Linear Search vs. Binary Search (`O(N)` vs. `O(log N)`)
+Strictly increasing unique values and targets within `[-9999, 9999]` across `SIZES = [250, 1000, 4000, 10000]`:
 ```bash
 leetbench compare \
   examples/01_linear_vs_binary_search/binary_search.py \
@@ -232,6 +313,7 @@ leetbench compare \
 ```
 
 ### Example 2: Quadratic vs. Linear Two Sum (`O(N^2)` vs. `O(N)`)
+Values and target (`400_000_001 + 400_000_003 = 800_000_004`) strictly within `[-10^9, 10^9]` across `SIZES = [250, 500, 1000, 2000, 4000]`:
 ```bash
 leetbench run \
   examples/02_quadratic_vs_linear/linear_two_sum.py \
@@ -255,7 +337,7 @@ leetbench compare \
 ```
 
 ### Example 4: Multiple Valid Outputs (Topological Sort: Kahn's BFS vs. DFS)
-Demonstrates `validate` and `compare_outputs` when two correct algorithms return different valid topological orderings:
+Demonstrates `validate` and `compare_outputs` when two correct algorithms return different valid topological orderings (`SIZES = [100, 300, 900, 2000]` within `numCourses <= 2000` and `edges <= 5000`):
 
 ```bash
 leetbench compare \

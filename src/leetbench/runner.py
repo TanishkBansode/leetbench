@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Final, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Final, Sequence
 
 from leetbench.analysis import (
     DIAGNOSTICS_NOTE,
@@ -21,7 +21,9 @@ from leetbench.analysis import (
     fit_opcode_scaling,
 )
 from leetbench.discovery import (
+    _apply_unordered_to_loaded,
     load_config,
+    load_config_ref,
     load_solution,
     validate_generator_compatibility,
 )
@@ -35,6 +37,7 @@ from leetbench.models import (
     DifferentialCheckResult,
     DifferentialMismatchError,
     LeetBenchError,
+    LoadedConfig,
     MemoryStats,
     OpcodeStats,
     ProfileHotspot,
@@ -45,6 +48,10 @@ from leetbench.models import (
     SolutionDiscoveryError,
     TimingStats,
 )
+
+if TYPE_CHECKING:
+    from leetbench.config_api import BenchmarkConfig
+    from leetbench.problems.spec import ProblemSpec
 
 MEMORY_NOTE: Final[str] = (
     "Measured via Python tracemalloc (tracks Python-level allocations only; "
@@ -66,6 +73,7 @@ def _validate_run_params(
     warmup: int,
     seed: int,
     timeout: float,
+    recursion_limit: int | None = None,
 ) -> None:
     if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
         raise ValueError(f"samples must be an integer >= 1, got {samples!r}")
@@ -80,6 +88,291 @@ def _validate_run_params(
         or float(timeout) <= 0.0
     ):
         raise ValueError(f"timeout must be a finite number > 0, got {timeout!r}")
+    if recursion_limit is not None:
+        if (
+            isinstance(recursion_limit, bool)
+            or not isinstance(recursion_limit, int)
+            or recursion_limit < 50
+        ):
+            raise ValueError(
+                f"recursion_limit must be an integer >= 50, got {recursion_limit!r}"
+            )
+
+
+def _resolve_runner_config(
+    config_input: str | Path | ProblemSpec | BenchmarkConfig | dict[str, Any],
+    *,
+    sizes: Sequence[int] | None,
+    strata: Sequence[str] | None,
+    work_dir: Path,
+    unordered: bool = False,
+    offline: bool = False,
+) -> tuple[LoadedConfig, str, dict[str, Any] | None, str, dict[str, Any] | None]:
+    """Resolve config input to (LoadedConfig, summary_file_path, summary_config_ref, worker_config_path, worker_config_ref)."""
+    from leetbench.config_api import BenchmarkConfig
+    from leetbench.problems.spec import ProblemSpec
+
+    if isinstance(config_input, ProblemSpec):
+        eff_unordered = bool(config_input.unordered or unordered)
+        ref_dict: dict[str, Any] = {
+            "kind": "preset",
+            "problem": config_input.slug,
+        }
+        if eff_unordered:
+            ref_dict["unordered"] = True
+        if offline:
+            ref_dict["offline"] = True
+        config = load_config_ref(
+            ref_dict,
+            sizes=sizes,
+            strata=strata,
+            include_cases=False,
+        )
+        return (
+            config,
+            config.file_path,
+            config.config_ref,
+            config.file_path,
+            config.config_ref,
+        )
+
+    if isinstance(config_input, BenchmarkConfig):
+        cfg_strata = [s.name for s in config_input.strata]
+        if strata is not None:
+            if isinstance(strata, (str, bytes)) or not isinstance(strata, Sequence):
+                raise ConfigValidationError(
+                    "'strata' override must be a sequence of stratum names, not a string"
+                )
+            if len(strata) == 0:
+                raise ConfigValidationError(
+                    "Requested 'strata' override must not be empty"
+                )
+            for st in strata:
+                if not isinstance(st, str) or not st.strip():
+                    raise ConfigValidationError(
+                        f"Invalid requested stratum {st!r}: must be a non-empty string"
+                    )
+                if st not in cfg_strata:
+                    raise ConfigValidationError(
+                        f"Requested stratum {st!r} is not in BenchmarkConfig strata {cfg_strata}"
+                    )
+
+        eff_unordered = bool(config_input.unordered or unordered)
+        eff_offline = bool(config_input.offline or offline)
+        if (
+            not config_input.has_custom_overrides()
+            and config_input.problem_slug is not None
+        ):
+            eff_sizes = sizes if sizes is not None else config_input.sizes
+            eff_strata = (
+                strata if strata is not None else (cfg_strata if cfg_strata else None)
+            )
+            ref_dict = {
+                "kind": "preset",
+                "problem": config_input.problem_slug,
+            }
+            if eff_unordered:
+                ref_dict["unordered"] = True
+            if eff_offline:
+                ref_dict["offline"] = True
+            config = load_config_ref(
+                ref_dict,
+                sizes=eff_sizes,
+                strata=eff_strata,
+                include_cases=False,
+            )
+            return (
+                config,
+                config.file_path,
+                config.config_ref,
+                config.file_path,
+                config.config_ref,
+            )
+
+        cfg_to_write = (
+            config_input.with_sizes(sizes) if sizes is not None else config_input
+        )
+        if eff_unordered and cfg_to_write.compare_outputs_fn is None:
+            from leetbench.validators import compare_unordered_elements
+
+            cfg_to_write = cfg_to_write.with_compare_outputs(compare_unordered_elements)
+        tmp_cfg_path = work_dir / "_generated_config.py"
+        cfg_to_write.write_config(tmp_cfg_path, standalone=False, overwrite=True)
+        config = load_config(tmp_cfg_path, sizes=sizes, strata=strata)
+        if eff_unordered:
+            config = _apply_unordered_to_loaded(config, True)
+            if config.config_ref is not None:
+                config.config_ref = {**config.config_ref, "unordered": True}
+        return (
+            config,
+            "<BenchmarkConfig>",
+            None,
+            str(tmp_cfg_path),
+            config.config_ref,
+        )
+
+    if isinstance(config_input, dict):
+        config = load_config_ref(
+            config_input,
+            sizes=sizes,
+            strata=strata,
+            include_cases=False,
+            unordered=True if unordered else None,
+            offline=True if offline else None,
+        )
+        return (
+            config,
+            config.file_path,
+            config.config_ref,
+            config.file_path,
+            config.config_ref,
+        )
+
+    if isinstance(config_input, str):
+        if config_input.startswith("preset:"):
+            ref = config_input[len("preset:") :]
+            ref_dict = {"kind": "preset", "problem": ref}
+            if unordered:
+                ref_dict["unordered"] = True
+            if offline:
+                ref_dict["offline"] = True
+            config = load_config_ref(
+                ref_dict,
+                sizes=sizes,
+                strata=strata,
+                include_cases=False,
+            )
+            return (
+                config,
+                config.file_path,
+                config.config_ref,
+                config.file_path,
+                config.config_ref,
+            )
+        if config_input.startswith("template:"):
+            tpl_name = config_input[len("template:") :]
+            ref_dict = {
+                "kind": "template",
+                "template": tpl_name,
+                "unordered": bool(unordered),
+            }
+            config = load_config_ref(
+                ref_dict,
+                sizes=sizes,
+                strata=strata,
+                include_cases=False,
+            )
+            return (
+                config,
+                config.file_path,
+                config.config_ref,
+                config.file_path,
+                config.config_ref,
+            )
+        if config_input.startswith("module:") and ":" in config_input[len("module:") :]:
+            target = config_input[len("module:") :]
+            ref_dict = {"kind": "module", "target": target}
+            if unordered:
+                ref_dict["unordered"] = True
+            if offline:
+                ref_dict["offline"] = True
+            config = load_config_ref(
+                ref_dict,
+                sizes=sizes,
+                strata=strata,
+                include_cases=False,
+            )
+            return (
+                config,
+                config.file_path,
+                config.config_ref,
+                config.file_path,
+                config.config_ref,
+            )
+        if (
+            ":" in config_input
+            and not Path(config_input).expanduser().exists()
+            and not config_input.endswith(".py")
+        ):
+            ref_dict = {"kind": "module", "target": config_input}
+            if unordered:
+                ref_dict["unordered"] = True
+            if offline:
+                ref_dict["offline"] = True
+            config = load_config_ref(
+                ref_dict,
+                sizes=sizes,
+                strata=strata,
+                include_cases=False,
+            )
+            return (
+                config,
+                config.file_path,
+                config.config_ref,
+                config.file_path,
+                config.config_ref,
+            )
+        config = load_config(config_input, sizes=sizes, strata=strata)
+        if unordered:
+            config = _apply_unordered_to_loaded(config, True)
+            if config.config_ref is not None:
+                config.config_ref = {**config.config_ref, "unordered": True}
+        return (
+            config,
+            config.file_path,
+            config.config_ref,
+            config.file_path,
+            config.config_ref,
+        )
+
+    if isinstance(config_input, Path):
+        config = load_config(config_input, sizes=sizes, strata=strata)
+        if unordered:
+            config = _apply_unordered_to_loaded(config, True)
+            if config.config_ref is not None:
+                config.config_ref = {**config.config_ref, "unordered": True}
+        return (
+            config,
+            config.file_path,
+            config.config_ref,
+            config.file_path,
+            config.config_ref,
+        )
+
+    raise ConfigValidationError(
+        f"Unsupported config_path type: {type(config_input).__name__}"
+    )
+
+
+def _validate_and_warn_sizes(config: LoadedConfig) -> None:
+    seen: set[int] = set()
+    for s in config.sizes:
+        if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
+            raise ConfigValidationError(
+                f"Invalid size {s!r}: all sizes must be strictly positive integers"
+            )
+        if s in seen:
+            raise ConfigValidationError(
+                f"Duplicate size {s}: sizes must be unique"
+            )
+        if s < config.min_n:
+            raise ConfigValidationError(
+                f"Size {s} is below minimum problem size min_n={config.min_n}"
+            )
+        seen.add(s)
+
+    if config.official_max_n is not None:
+        for s in config.sizes:
+            if s > config.official_max_n:
+                slug_part = (
+                    f" for '{config.problem_slug}'"
+                    if config.problem_slug is not None
+                    else ""
+                )
+                sys.stderr.write(
+                    f"Warning: size {s} exceeds official LeetCode constraint "
+                    f"max_n={config.official_max_n}{slug_part}\n"
+                )
 
 
 def _linear_percentile(sorted_vals: list[float], q: float) -> float:
@@ -343,6 +636,8 @@ def _run_profiling_nonfatal(
     solution_path: str,
     method: str | None,
     config_path: str,
+    config_ref: dict[str, Any] | None,
+    recursion_limit: int | None,
     size: int,
     stratum: str,
     seed: int,
@@ -358,6 +653,8 @@ def _run_profiling_nonfatal(
                 "solution_path": solution_path,
                 "method": method,
                 "config_path": config_path,
+                "config_ref": config_ref,
+                "recursion_limit": recursion_limit,
                 "size": size,
                 "stratum": stratum,
                 "seed": seed,
@@ -388,6 +685,8 @@ def _run_opcodes_nonfatal(
     solution_path: str,
     method: str | None,
     config_path: str,
+    config_ref: dict[str, Any] | None,
+    recursion_limit: int | None,
     size: int,
     stratum: str,
     seed: int,
@@ -415,6 +714,8 @@ def _run_opcodes_nonfatal(
                 "solution_path": solution_path,
                 "method": method,
                 "config_path": config_path,
+                "config_ref": config_ref,
+                "recursion_limit": recursion_limit,
                 "size": size,
                 "stratum": stratum,
                 "seed": seed,
@@ -464,6 +765,8 @@ def _measure_aa_noise_floor(
     sol_a_path: str,
     method_a: str,
     config_path: str,
+    config_ref: dict[str, Any] | None,
+    recursion_limit: int | None,
     size: int,
     stratum: str,
     samples: int,
@@ -482,6 +785,8 @@ def _measure_aa_noise_floor(
                 "method_a": method_a,
                 "method_b": method_a,
                 "config_path": config_path,
+                "config_ref": config_ref,
+                "recursion_limit": recursion_limit,
                 "size": size,
                 "stratum": stratum,
                 "samples": max(samples, 10),
@@ -656,17 +961,30 @@ def _compute_overall_verdict(
     return ("inconclusive", None)
 
 
-def _generate_run_conclusions(result: RunResult) -> list[str]:
+def _generate_run_conclusions(
+    result: RunResult,
+    *,
+    validation_note: str | None = None,
+) -> list[str]:
     conclusions: list[str] = []
     if result.validation_passed is True:
-        conclusions.append(
-            f"Correctness validation passed across {result.cases_validated} deterministic "
-            "test cases using config.validate."
-        )
+        if result.config.tier == "dataset":
+            conclusions.append(
+                f"Correctness validation passed across {result.cases_validated} static "
+                "dataset test cases."
+            )
+        else:
+            conclusions.append(
+                f"Correctness validation passed across {result.cases_validated} deterministic "
+                "test cases using config.validate."
+            )
     elif result.validation_passed is None:
-        conclusions.append(
-            "No config.validate function was provided; correctness was not checked automatically."
-        )
+        if validation_note:
+            conclusions.append(validation_note)
+        else:
+            conclusions.append(
+                "No config.validate function was provided; correctness was not checked automatically."
+            )
 
     if result.measurements:
         fastest = min(result.measurements, key=lambda m: m.timing.median_ns)
@@ -727,7 +1045,11 @@ def _generate_run_conclusions(result: RunResult) -> list[str]:
     return conclusions
 
 
-def _generate_compare_conclusions(result: CompareResult) -> list[str]:
+def _generate_compare_conclusions(
+    result: CompareResult,
+    *,
+    dataset_note: str | None = None,
+) -> list[str]:
     conclusions: list[str] = []
     diff = result.differential
     if diff.passed:
@@ -736,12 +1058,16 @@ def _generate_compare_conclusions(result: CompareResult) -> list[str]:
             checks.append("config.validate")
         if diff.used_custom_comparator:
             checks.append("config.compare_outputs")
+        if result.config.tier == "dataset" and dataset_note is None:
+            checks.append("static dataset cases")
         if not checks:
             checks.append("structural equality")
         conclusions.append(
             f"Differential testing passed across {diff.cases_checked} deterministic cases "
             f"({', '.join(checks)})."
         )
+    if dataset_note:
+        conclusions.append(dataset_note)
 
     meaningful_a = sum(
         1 for c in result.comparisons if c.statistically_meaningful and c.faster == "A"
@@ -795,7 +1121,7 @@ def _generate_compare_conclusions(result: CompareResult) -> list[str]:
 
 def run_benchmark(
     solution_path: str | Path,
-    config_path: str | Path,
+    config_path: str | Path | ProblemSpec | BenchmarkConfig | dict[str, Any],
     *,
     method: str | None = None,
     samples: int = 15,
@@ -803,24 +1129,80 @@ def run_benchmark(
     seed: int = 42,
     timeout: float = 10.0,
     strata: Sequence[str] | None = None,
+    sizes: Sequence[int] | None = None,
+    recursion_limit: int | None = None,
     profile: bool = True,
+    unordered: bool = False,
+    offline: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> RunResult:
     """Run correctness validation, timing, memory, scaling, AST diagnostics, and profiling."""
-    _validate_run_params(samples=samples, warmup=warmup, seed=seed, timeout=timeout)
+    _validate_run_params(
+        samples=samples,
+        warmup=warmup,
+        seed=seed,
+        timeout=timeout,
+        recursion_limit=recursion_limit,
+    )
 
     _emit_progress(progress, "Validating solution and config...")
     sol = load_solution(solution_path, method=method)
-    config = load_config(config_path, strata=strata)
-    validate_generator_compatibility(sol.info, config, seed=seed)
 
     measurements: list[SizeMeasurement] = []
     cases_validated = 0
-    validation_passed: bool | None = True if config.has_validate else None
+    validation_note: str | None = None
 
     with tempfile.TemporaryDirectory(prefix="leetbench_run_") as tmp_dir_str:
         work_dir = Path(tmp_dir_str)
+        (
+            config,
+            summary_file_path,
+            summary_config_ref,
+            worker_config_path,
+            worker_config_ref,
+        ) = _resolve_runner_config(
+            config_path,
+            sizes=sizes,
+            strata=strata,
+            work_dir=work_dir,
+            unordered=unordered,
+            offline=offline,
+        )
+        _validate_and_warn_sizes(config)
+        validate_generator_compatibility(sol.info, config, seed=seed)
+        validation_passed: bool | None = True if config.has_validate else None
         seq_id = 0
+
+        if config.tier == "dataset":
+            _emit_progress(
+                progress,
+                f"Validating against static dataset cases ({config.problem_slug})...",
+            )
+            seq_id += 1
+            ds_res = _invoke_worker(
+                {
+                    "mode": "validate_dataset",
+                    "solution_path": sol.info.file_path,
+                    "method": sol.info.method_name,
+                    "config_path": worker_config_path,
+                    "config_ref": worker_config_ref,
+                    "recursion_limit": recursion_limit,
+                    "unordered": bool(config.unordered or unordered),
+                    "offline": bool(offline),
+                    "size": 0,
+                    "stratum": "dataset",
+                    "solution_label": "solution",
+                },
+                work_dir=work_dir,
+                seq_id=seq_id,
+                timeout=max(float(timeout), 30.0),
+                default_label="solution",
+            )
+            validation_passed = ds_res.get("validation_passed")
+            cases_validated = int(ds_res.get("cases_validated", 0))
+            raw_note = ds_res.get("note")
+            if isinstance(raw_note, str) and raw_note.strip():
+                validation_note = raw_note.strip()
 
         if config.sizes_explicit and config.has_validate:
             for stratum in config.strata:
@@ -835,7 +1217,9 @@ def run_benchmark(
                             "mode": "validate_single",
                             "solution_path": sol.info.file_path,
                             "method": sol.info.method_name,
-                            "config_path": config.file_path,
+                            "config_path": worker_config_path,
+                            "config_ref": worker_config_ref,
+                            "recursion_limit": recursion_limit,
                             "size": size,
                             "stratum": stratum,
                             "seed": seed,
@@ -864,7 +1248,9 @@ def run_benchmark(
                             "mode": "validate_single",
                             "solution_path": sol.info.file_path,
                             "method": sol.info.method_name,
-                            "config_path": config.file_path,
+                            "config_path": worker_config_path,
+                            "config_ref": worker_config_ref,
+                            "recursion_limit": recursion_limit,
                             "size": size,
                             "stratum": stratum,
                             "seed": seed,
@@ -889,7 +1275,9 @@ def run_benchmark(
                         "mode": "measure_single",
                         "solution_path": sol.info.file_path,
                         "method": sol.info.method_name,
-                        "config_path": config.file_path,
+                        "config_path": worker_config_path,
+                        "config_ref": worker_config_ref,
+                        "recursion_limit": recursion_limit,
                         "size": size,
                         "stratum": stratum,
                         "samples": samples,
@@ -918,7 +1306,9 @@ def run_benchmark(
                 op_stats, ran_opcodes = _run_opcodes_nonfatal(
                     solution_path=sol.info.file_path,
                     method=sol.info.method_name,
-                    config_path=config.file_path,
+                    config_path=worker_config_path,
+                    config_ref=worker_config_ref,
+                    recursion_limit=recursion_limit,
                     size=size,
                     stratum=stratum,
                     seed=seed,
@@ -984,7 +1374,9 @@ def run_benchmark(
             profile_result = _run_profiling_nonfatal(
                 solution_path=sol.info.file_path,
                 method=sol.info.method_name,
-                config_path=config.file_path,
+                config_path=worker_config_path,
+                config_ref=worker_config_ref,
+                recursion_limit=recursion_limit,
                 size=prof_size,
                 stratum=prof_stratum,
                 seed=seed,
@@ -1032,7 +1424,7 @@ def run_benchmark(
     diagnostics = analyze_ast(sol.info.file_path)
 
     cfg_summary = ConfigSummary(
-        file_path=config.file_path,
+        file_path=summary_file_path,
         sizes=measured_sizes,
         strata=list(config.strata),
         samples=samples,
@@ -1043,6 +1435,12 @@ def run_benchmark(
         has_compare_outputs=config.has_compare_outputs,
         input_type=config.input_type,
         sizes_explicit=config.sizes_explicit,
+        config_ref=summary_config_ref,
+        problem_id=config.problem_id,
+        problem_slug=config.problem_slug,
+        official_constraints=config.official_constraints,
+        tier=config.tier,
+        source=config.source,
     )
 
     result = RunResult(
@@ -1059,14 +1457,16 @@ def run_benchmark(
         opcode_scaling=opcode_scaling,
         opcode_note=OPCODE_NOTE,
     )
-    result.conclusions = _generate_run_conclusions(result)
+    result.conclusions = _generate_run_conclusions(
+        result, validation_note=validation_note
+    )
     return result
 
 
 def compare_solutions(
     solution_a_path: str | Path,
     solution_b_path: str | Path,
-    config_path: str | Path,
+    config_path: str | Path | ProblemSpec | BenchmarkConfig | dict[str, Any],
     *,
     method: str | None = None,
     method_a: str | None = None,
@@ -1076,11 +1476,21 @@ def compare_solutions(
     seed: int = 42,
     timeout: float = 10.0,
     strata: Sequence[str] | None = None,
+    sizes: Sequence[int] | None = None,
+    recursion_limit: int | None = None,
     profile: bool = True,
+    unordered: bool = False,
+    offline: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> CompareResult:
     """Differential-test and benchmark two LeetCode solutions head-to-head."""
-    _validate_run_params(samples=samples, warmup=warmup, seed=seed, timeout=timeout)
+    _validate_run_params(
+        samples=samples,
+        warmup=warmup,
+        seed=seed,
+        timeout=timeout,
+        recursion_limit=recursion_limit,
+    )
 
     eff_method_a = method_a if method_a is not None else method
     eff_method_b = method_b if method_b is not None else method
@@ -1088,16 +1498,67 @@ def compare_solutions(
     _emit_progress(progress, "Validating solutions and config...")
     sol_a = load_solution(solution_a_path, method=eff_method_a)
     sol_b = load_solution(solution_b_path, method=eff_method_b)
-    config = load_config(config_path, strata=strata)
-    validate_generator_compatibility(sol_a.info, config, seed=seed)
-    validate_generator_compatibility(sol_b.info, config, seed=seed)
 
     cases_checked = 0
+    dataset_note: str | None = None
     measured_rows: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="leetbench_cmp_") as tmp_dir_str:
         work_dir = Path(tmp_dir_str)
+        (
+            config,
+            summary_file_path,
+            summary_config_ref,
+            worker_config_path,
+            worker_config_ref,
+        ) = _resolve_runner_config(
+            config_path,
+            sizes=sizes,
+            strata=strata,
+            work_dir=work_dir,
+            unordered=unordered,
+            offline=offline,
+        )
+        _validate_and_warn_sizes(config)
+        validate_generator_compatibility(sol_a.info, config, seed=seed)
+        validate_generator_compatibility(sol_b.info, config, seed=seed)
         seq_id = 0
+
+        if config.tier == "dataset":
+            ds_timeout = max(float(timeout), 30.0)
+            static_counts: list[int] = []
+            for sol_obj, lbl in ((sol_a, "solution_a"), (sol_b, "solution_b")):
+                _emit_progress(
+                    progress,
+                    f"Validating {lbl} against static dataset cases ({config.problem_slug})...",
+                )
+                seq_id += 1
+                ds_res = _invoke_worker(
+                    {
+                        "mode": "validate_dataset",
+                        "solution_path": sol_obj.info.file_path,
+                        "method": sol_obj.info.method_name,
+                        "config_path": worker_config_path,
+                        "config_ref": worker_config_ref,
+                        "recursion_limit": recursion_limit,
+                        "unordered": bool(config.unordered or unordered),
+                        "offline": bool(offline),
+                        "size": 0,
+                        "stratum": "dataset",
+                        "solution_label": lbl,
+                    },
+                    work_dir=work_dir,
+                    seq_id=seq_id,
+                    timeout=ds_timeout,
+                    default_label=lbl,
+                )
+                if ds_res.get("validation_passed") is True:
+                    static_counts.append(int(ds_res.get("cases_validated", 0)))
+                raw_note = ds_res.get("note")
+                if dataset_note is None and isinstance(raw_note, str) and raw_note.strip():
+                    dataset_note = raw_note.strip()
+            if len(static_counts) == 2:
+                cases_checked += static_counts[0]
 
         if config.sizes_explicit:
             for stratum in config.strata:
@@ -1114,7 +1575,9 @@ def compare_solutions(
                             "solution_b_path": sol_b.info.file_path,
                             "method_a": sol_a.info.method_name,
                             "method_b": sol_b.info.method_name,
-                            "config_path": config.file_path,
+                            "config_path": worker_config_path,
+                            "config_ref": worker_config_ref,
+                            "recursion_limit": recursion_limit,
                             "size": size,
                             "stratum": stratum,
                             "seed": seed,
@@ -1144,7 +1607,9 @@ def compare_solutions(
                             "solution_b_path": sol_b.info.file_path,
                             "method_a": sol_a.info.method_name,
                             "method_b": sol_b.info.method_name,
-                            "config_path": config.file_path,
+                            "config_path": worker_config_path,
+                            "config_ref": worker_config_ref,
+                            "recursion_limit": recursion_limit,
                             "size": size,
                             "stratum": stratum,
                             "seed": seed,
@@ -1170,7 +1635,9 @@ def compare_solutions(
                         "solution_b_path": sol_b.info.file_path,
                         "method_a": sol_a.info.method_name,
                         "method_b": sol_b.info.method_name,
-                        "config_path": config.file_path,
+                        "config_path": worker_config_path,
+                        "config_ref": worker_config_ref,
+                        "recursion_limit": recursion_limit,
                         "size": size,
                         "stratum": stratum,
                         "samples": samples,
@@ -1210,7 +1677,9 @@ def compare_solutions(
                 op_a, ran_op_a = _run_opcodes_nonfatal(
                     solution_path=sol_a.info.file_path,
                     method=sol_a.info.method_name,
-                    config_path=config.file_path,
+                    config_path=worker_config_path,
+                    config_ref=worker_config_ref,
+                    recursion_limit=recursion_limit,
                     size=size,
                     stratum=stratum,
                     seed=seed,
@@ -1227,7 +1696,9 @@ def compare_solutions(
                 op_b, ran_op_b = _run_opcodes_nonfatal(
                     solution_path=sol_b.info.file_path,
                     method=sol_b.info.method_name,
-                    config_path=config.file_path,
+                    config_path=worker_config_path,
+                    config_ref=worker_config_ref,
+                    recursion_limit=recursion_limit,
                     size=size,
                     stratum=stratum,
                     seed=seed,
@@ -1299,7 +1770,9 @@ def compare_solutions(
         aa_noise_floor = _measure_aa_noise_floor(
             sol_a_path=sol_a.info.file_path,
             method_a=sol_a.info.method_name,
-            config_path=config.file_path,
+            config_path=worker_config_path,
+            config_ref=worker_config_ref,
+            recursion_limit=recursion_limit,
             size=aa_size,
             stratum=aa_stratum,
             samples=samples,
@@ -1324,7 +1797,9 @@ def compare_solutions(
             profile_a = _run_profiling_nonfatal(
                 solution_path=sol_a.info.file_path,
                 method=sol_a.info.method_name,
-                config_path=config.file_path,
+                config_path=worker_config_path,
+                config_ref=worker_config_ref,
+                recursion_limit=recursion_limit,
                 size=prof_size,
                 stratum=prof_stratum,
                 seed=seed,
@@ -1337,7 +1812,9 @@ def compare_solutions(
             profile_b = _run_profiling_nonfatal(
                 solution_path=sol_b.info.file_path,
                 method=sol_b.info.method_name,
-                config_path=config.file_path,
+                config_path=worker_config_path,
+                config_ref=worker_config_ref,
+                recursion_limit=recursion_limit,
                 size=prof_size,
                 stratum=prof_stratum,
                 seed=seed,
@@ -1446,7 +1923,7 @@ def compare_solutions(
     )
 
     cfg_summary = ConfigSummary(
-        file_path=config.file_path,
+        file_path=summary_file_path,
         sizes=measured_sizes,
         strata=list(config.strata),
         samples=samples,
@@ -1457,6 +1934,12 @@ def compare_solutions(
         has_compare_outputs=config.has_compare_outputs,
         input_type=config.input_type,
         sizes_explicit=config.sizes_explicit,
+        config_ref=summary_config_ref,
+        problem_id=config.problem_id,
+        problem_slug=config.problem_slug,
+        official_constraints=config.official_constraints,
+        tier=config.tier,
+        source=config.source,
     )
 
     result = CompareResult(
@@ -1480,5 +1963,7 @@ def compare_solutions(
         opcode_scaling_b=opcode_scaling_b,
         opcode_note=OPCODE_NOTE,
     )
-    result.conclusions = _generate_compare_conclusions(result)
+    result.conclusions = _generate_compare_conclusions(
+        result, dataset_note=dataset_note
+    )
     return result

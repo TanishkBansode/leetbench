@@ -19,7 +19,12 @@ import tracemalloc
 from pathlib import Path
 from typing import Any, Final
 
-from leetbench.discovery import load_config, load_solution
+from leetbench.discovery import (
+    _apply_unordered_to_loaded,
+    load_config,
+    load_config_ref,
+    load_solution,
+)
 from leetbench.models import (
     ConfigValidationError,
     LoadedConfig,
@@ -121,10 +126,11 @@ def _generate_case_args(
     return args
 
 
-def _positional_arity_info(fn: Any) -> tuple[int, int]:
+def _positional_arity_info(fn: Any) -> tuple[int, int | None]:
     sig = inspect.signature(fn)
     min_pos = 0
     total_pos = 0
+    has_varargs = False
     for param in sig.parameters.values():
         if param.kind in (
             inspect.Parameter.POSITIONAL_ONLY,
@@ -133,7 +139,13 @@ def _positional_arity_info(fn: Any) -> tuple[int, int]:
             total_pos += 1
             if param.default is inspect.Parameter.empty:
                 min_pos += 1
-    return min_pos, total_pos
+        elif param.kind == inspect.Parameter.VAR_POSITIONAL:
+            has_varargs = True
+    return min_pos, (None if has_varargs else total_pos)
+
+
+def _accepts_arity(min_pos: int, max_pos: int | None, n: int) -> bool:
+    return min_pos <= n and (max_pos is None or max_pos >= n)
 
 
 def _call_validate(
@@ -142,11 +154,15 @@ def _call_validate(
     output: Any,
     final_inputs: tuple[Any, ...],
 ) -> bool:
-    min_pos, total_pos = _positional_arity_info(validate_fn)
-    if min_pos == 3 or (total_pos >= 3 and min_pos <= 3):
+    min_pos, max_pos = _positional_arity_info(validate_fn)
+    if _accepts_arity(min_pos, max_pos, 3):
         return bool(validate_fn(orig_inputs, output, final_inputs))
-    inputs_arg = final_inputs if output is None else orig_inputs
-    return bool(validate_fn(inputs_arg, output))
+    if _accepts_arity(min_pos, max_pos, 2):
+        inputs_arg = final_inputs if output is None else orig_inputs
+        return bool(validate_fn(inputs_arg, output))
+    raise ConfigValidationError(
+        "'validate' must accept 2 args (inputs, output) or 3 args (orig_inputs, output, final_inputs)"
+    )
 
 
 def _call_compare_outputs(
@@ -157,10 +173,41 @@ def _call_compare_outputs(
     out_b: Any,
     final_b: tuple[Any, ...],
 ) -> bool:
-    min_pos, total_pos = _positional_arity_info(compare_fn)
-    if min_pos == 5 or (total_pos >= 5 and min_pos <= 5):
+    min_pos, max_pos = _positional_arity_info(compare_fn)
+    if _accepts_arity(min_pos, max_pos, 5):
         return bool(compare_fn(orig_inputs, out_a, final_a, out_b, final_b))
-    return bool(compare_fn(orig_inputs, out_a, out_b))
+    if _accepts_arity(min_pos, max_pos, 3):
+        return bool(compare_fn(orig_inputs, out_a, out_b))
+    raise ConfigValidationError(
+        "'compare_outputs' must accept 3 args (orig_inputs, out_a, out_b) or 5 args (orig_inputs, out_a, final_a, out_b, final_b)"
+    )
+
+
+def _load_worker_config(
+    req: dict[str, Any],
+    stratum: str | None = None,
+    *,
+    include_cases: bool = False,
+) -> LoadedConfig:
+    strata_arg = [stratum] if stratum is not None else None
+    unordered = bool(req.get("unordered", False))
+    offline = bool(req.get("offline", False))
+    config_ref = req.get("config_ref")
+    if config_ref is not None:
+        return load_config_ref(
+            config_ref,
+            strata=strata_arg,
+            include_cases=include_cases,
+            unordered=True if unordered else None,
+            offline=True if offline else None,
+        )
+    config_path = req.get("config_path")
+    if config_path is None:
+        raise ConfigValidationError(
+            "Worker request must include 'config_ref' or 'config_path'"
+        )
+    loaded = load_config(config_path, strata=strata_arg)
+    return _apply_unordered_to_loaded(loaded, unordered)
 
 
 class _WorkerRuntimeError(Exception):
@@ -255,7 +302,7 @@ def _run_validate_single(req: dict[str, Any], status_path: Path) -> dict[str, An
     label = str(req.get("solution_label", "solution"))
 
     sol = load_solution(req["solution_path"], method=req.get("method"))
-    config = load_config(req["config_path"], strata=[stratum])
+    config = _load_worker_config(req, stratum)
     if config.validate_fn is None:
         return {"ok": True, "cases_validated": 0}
 
@@ -305,6 +352,75 @@ def _run_validate_single(req: dict[str, Any], status_path: Path) -> dict[str, An
             raise _WorkerMismatchError(mismatch, mismatch["reason"])
 
     return {"ok": True, "cases_validated": cases_per_stratum}
+
+
+def _run_validate_dataset(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
+    label = str(req.get("solution_label", "solution"))
+    sol = load_solution(req["solution_path"], method=req.get("method"))
+    config = _load_worker_config(req, stratum=None, include_cases=True)
+    cases = config.dataset_cases
+    if not cases:
+        return {
+            "ok": True,
+            "validation_passed": None,
+            "cases_validated": 0,
+            "note": "No static dataset assertions available to validate.",
+        }
+
+    from leetbench.datasets.spec import validate_dataset_cases
+
+    _write_status(status_path, label, 0, "dataset")
+
+    def _invoke_fresh(*call_args: Any) -> Any:
+        try:
+            instance = sol.solution_cls()
+            fn = getattr(instance, sol.info.method_name)
+            return fn(*call_args)
+        except Exception as exc:
+            raise _WorkerRuntimeError(
+                solution_label=label,
+                size=0,
+                stratum="dataset",
+                message=(
+                    f"Runtime error in {label} during dataset validation: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+                traceback_text=traceback.format_exc(),
+            ) from exc
+
+    passed, count, detail = validate_dataset_cases(
+        _invoke_fresh,
+        cases,
+        param_types=config.param_types,
+        return_type=config.return_type or "Any",
+        unordered=config.unordered,
+    )
+
+    if passed is False:
+        d = detail or {}
+        case_idx = int(d.get("case_index", count))
+        reason = str(d.get("reason", "Dataset assertion failed"))
+        expected_repr = str(d.get("expected_repr", ""))
+        actual_repr = str(d.get("actual_repr", ""))
+        mismatch = {
+            "size": 0,
+            "stratum": "dataset",
+            "case_index": case_idx,
+            "seed": 0,
+            "inputs_repr": str(d.get("inputs_repr", "")),
+            "output_a_repr": actual_repr if label != "solution_b" else f"expected={expected_repr}",
+            "output_b_repr": actual_repr if label == "solution_b" else f"expected={expected_repr}",
+            "reason": f"{label} failed dataset case #{case_idx}: {reason}",
+        }
+        raise _WorkerMismatchError(mismatch, mismatch["reason"])
+
+    note = str((detail or {}).get("note", "")) if detail else None
+    return {
+        "ok": True,
+        "validation_passed": passed,
+        "cases_validated": int(count),
+        "note": note,
+    }
 
 
 def _compute_reps(est_call_ns: float, est_prep_ns: float) -> int:
@@ -435,7 +551,7 @@ def _run_measure_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
     label = str(req.get("solution_label", "solution"))
 
     sol = load_solution(req["solution_path"], method=req.get("method"))
-    config = load_config(req["config_path"], strata=[stratum])
+    config = _load_worker_config(req, stratum)
     case_seed_0 = derive_case_seed(seed, size, stratum, 0)
     base_args_0 = _generate_case_args(
         config, size, stratum, case_seed_0, [sol.info], status_path
@@ -496,7 +612,7 @@ def _run_opcodes_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
     label = str(req.get("solution_label", "solution"))
 
     sol = load_solution(req["solution_path"], method=req.get("method"))
-    config = load_config(req["config_path"], strata=[stratum])
+    config = _load_worker_config(req, stratum)
     case_seed_0 = derive_case_seed(seed, size, stratum, 0)
     base_args = _generate_case_args(
         config, size, stratum, case_seed_0, [sol.info], status_path
@@ -582,7 +698,7 @@ def _run_profile_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
     label = str(req.get("solution_label", "solution"))
 
     sol = load_solution(req["solution_path"], method=req.get("method"))
-    config = load_config(req["config_path"], strata=[stratum])
+    config = _load_worker_config(req, stratum)
     case_seed = derive_case_seed(seed, size, stratum, 0)
     base_args = _generate_case_args(
         config, size, stratum, case_seed, [sol.info], status_path
@@ -644,7 +760,7 @@ def _run_differential_pair(req: dict[str, Any], status_path: Path) -> dict[str, 
 
     sol_a = load_solution(req["solution_a_path"], method=req.get("method_a"))
     sol_b = load_solution(req["solution_b_path"], method=req.get("method_b"))
-    config = load_config(req["config_path"], strata=[stratum])
+    config = _load_worker_config(req, stratum)
 
     for case_idx in range(cases_per_stratum):
         case_seed = derive_case_seed(seed, size, stratum, case_idx)
@@ -806,7 +922,7 @@ def _run_compare_pair(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
 
     sol_a = load_solution(req["solution_a_path"], method=req.get("method_a"))
     sol_b = load_solution(req["solution_b_path"], method=req.get("method_b"))
-    config = load_config(req["config_path"], strata=[stratum])
+    config = _load_worker_config(req, stratum)
     case_seed_0 = derive_case_seed(seed, size, stratum, 0)
     base_args_0 = _generate_case_args(
         config, size, stratum, case_seed_0, [sol_a.info, sol_b.info], status_path
@@ -926,20 +1042,36 @@ def _run_compare_pair(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
 
 
 def _dispatch(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
-    mode = req.get("mode")
-    if mode == "validate_single":
-        return _run_validate_single(req, status_path)
-    if mode == "measure_single":
-        return _run_measure_single(req, status_path)
-    if mode == "opcodes_single":
-        return _run_opcodes_single(req, status_path)
-    if mode == "profile_single":
-        return _run_profile_single(req, status_path)
-    if mode == "differential_pair":
-        return _run_differential_pair(req, status_path)
-    if mode == "compare_pair":
-        return _run_compare_pair(req, status_path)
-    raise ConfigValidationError(f"Unknown worker mode: {mode!r}")
+    limit = req.get("recursion_limit")
+    prev_limit: int | None = None
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 50:
+            raise ConfigValidationError(
+                f"recursion_limit must be an integer >= 50, got {limit!r}"
+            )
+        prev_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(limit)
+
+    try:
+        mode = req.get("mode")
+        if mode == "validate_single":
+            return _run_validate_single(req, status_path)
+        if mode == "validate_dataset":
+            return _run_validate_dataset(req, status_path)
+        if mode == "measure_single":
+            return _run_measure_single(req, status_path)
+        if mode == "opcodes_single":
+            return _run_opcodes_single(req, status_path)
+        if mode == "profile_single":
+            return _run_profile_single(req, status_path)
+        if mode == "differential_pair":
+            return _run_differential_pair(req, status_path)
+        if mode == "compare_pair":
+            return _run_compare_pair(req, status_path)
+        raise ConfigValidationError(f"Unknown worker mode: {mode!r}")
+    finally:
+        if prev_limit is not None:
+            sys.setrecursionlimit(prev_limit)
 
 
 def main(argv: list[str] | None = None) -> int:

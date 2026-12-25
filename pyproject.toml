@@ -20,6 +20,9 @@ leetbench = "leetbench.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"leetbench.datasets" = ["_dataset_catalog.json.gz"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

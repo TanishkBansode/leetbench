@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import shutil
 import sys
 from typing import Any
 
@@ -318,7 +319,18 @@ def format_run_report(result: RunResult, *, color: bool | None = None) -> str:
     lines.append(_style("1. Overview", "1;36", use_color=use_color))
     lines.append(f"  Solution: {_format_signature(result.solution)}")
     lines.append(f"  Solution file: {result.solution.file_path}")
+    if result.config.problem_id is not None and result.config.problem_slug is not None:
+        lines.append(
+            f"  Problem: #{result.config.problem_id} {result.config.problem_slug}"
+        )
+    elif result.config.problem_slug is not None:
+        lines.append(f"  Problem: {result.config.problem_slug}")
+    elif result.config.problem_id is not None:
+        lines.append(f"  Problem: #{result.config.problem_id}")
     lines.append(f"  Config file: {result.config.file_path}")
+    if result.config.tier is not None:
+        src_part = f" (source: {result.config.source})" if result.config.source else ""
+        lines.append(f"  Tier: {result.config.tier}{src_part}")
     if result.config.input_type:
         lines.append(f"  Input type: {result.config.input_type}")
     sizes_note = "" if result.config.sizes_explicit else " (auto (adaptive ladder))"
@@ -329,16 +341,25 @@ def format_run_report(result: RunResult, *, color: bool | None = None) -> str:
         f"seed={result.config.seed}, timeout={result.config.timeout_s:.3g}s"
     )
     if result.validation_passed is None:
+        if result.config.tier == "dataset":
+            skip_reason = " (in-place '-> None' or no static cases; see Conclusions)"
+        else:
+            skip_reason = " (no validate() function in config)"
         lines.append(
             "  Validation: "
             + _style("skipped", "33", use_color=use_color)
-            + " (no validate() function in config)"
+            + skip_reason
         )
     elif result.validation_passed:
+        val_target = (
+            "static dataset cases"
+            if result.config.tier == "dataset"
+            else "config.validate"
+        )
         lines.append(
             "  Validation: "
             + _style("PASSED", "1;32", use_color=use_color)
-            + f" ({result.cases_validated} case(s) checked against config.validate)"
+            + f" ({result.cases_validated} case(s) checked against {val_target})"
         )
     else:
         lines.append(
@@ -483,7 +504,18 @@ def format_compare_report(result: CompareResult, *, color: bool | None = None) -
     lines.append(f"    File: {result.solution_a.file_path}")
     lines.append(f"  Solution B: {_format_signature(result.solution_b)}")
     lines.append(f"    File: {result.solution_b.file_path}")
+    if result.config.problem_id is not None and result.config.problem_slug is not None:
+        lines.append(
+            f"  Problem: #{result.config.problem_id} {result.config.problem_slug}"
+        )
+    elif result.config.problem_slug is not None:
+        lines.append(f"  Problem: {result.config.problem_slug}")
+    elif result.config.problem_id is not None:
+        lines.append(f"  Problem: #{result.config.problem_id}")
     lines.append(f"  Config file: {result.config.file_path}")
+    if result.config.tier is not None:
+        src_part = f" (source: {result.config.source})" if result.config.source else ""
+        lines.append(f"  Tier: {result.config.tier}{src_part}")
     if result.config.input_type:
         lines.append(f"  Input type: {result.config.input_type}")
     sizes_note = "" if result.config.sizes_explicit else " (auto (adaptive ladder))"
@@ -735,6 +767,383 @@ def format_compare_report(result: CompareResult, *, color: bool | None = None) -
                 "  - Overall timing difference between Solution A and Solution B was inconclusive."
             )
 
+    return "\n".join(lines) + "\n"
+
+
+def _format_scaling_compact(sr: ScalingResult | None) -> str:
+    if sr is None or sr.is_inconclusive:
+        return "Inconclusive"
+    if sr.bootstrap_support is not None:
+        return f"{sr.classification} · {sr.bootstrap_support:.0%} support"
+    return sr.classification
+
+
+def _compact_rule_width(natural_width: int, width: int | None) -> int:
+    if width is None:
+        cols = shutil.get_terminal_size(fallback=(80, 24)).columns
+    else:
+        cols = width
+    if cols <= 0:
+        return max(40, natural_width)
+    return max(32, min(cols - 2, max(53, natural_width)))
+
+
+def _compare_memory_verdict(comparisons: list[ComparisonEntry]) -> str:
+    pairs: list[tuple[int, int]] = [
+        (c.memory_a.peak_bytes, c.memory_b.peak_bytes)
+        for c in comparisons
+        if c.memory_a.measured and c.memory_b.measured
+    ]
+    if not pairs:
+        return "Not available"
+
+    max_diff = max(abs(a - b) for a, b in pairs)
+    if max_diff < 1024:
+        return "Similar"
+
+    ratios: list[float] = []
+    for a, b in pairs:
+        if a <= 0 and b <= 0:
+            continue
+        ratios.append(b / max(a, 1) if a > 0 else float("inf"))
+    if not ratios:
+        return "Similar"
+
+    ratios.sort()
+    mid = len(ratios) // 2
+    median_ratio = (
+        ratios[mid]
+        if len(ratios) % 2 == 1
+        else math.sqrt(ratios[mid - 1] * ratios[mid])
+    )
+    if median_ratio >= 1.15:
+        return "A uses less"
+    if median_ratio <= 1.0 / 1.15:
+        return "B uses less"
+    return "Similar"
+
+
+def _format_stratum_result(
+    ratios: list[float],
+    *,
+    wins_a: int,
+    wins_b: int,
+    overall_winner: str,
+) -> str:
+    if not ratios:
+        return "n/a"
+    min_r = min(ratios)
+    max_r = max(ratios)
+    single = len(ratios) == 1
+
+    def _fmt_range(lo: float, hi: float) -> str:
+        if single or abs(hi - lo) < 0.005:
+            return f"{lo:.2f}x"
+        return f"{lo:.2f}–{hi:.2f}x"
+
+    if wins_a > 0 and wins_b == 0:
+        if min_r >= 1.0:
+            label = f"{_fmt_range(min_r, max_r)} faster"
+            return label if overall_winner == "A" else f"A {label}"
+        return f"{1.0 / min_r:.2f}x B – {max_r:.2f}x A"
+
+    if wins_b > 0 and wins_a == 0:
+        if max_r <= 1.0:
+            b_lo = 1.0 / max_r
+            b_hi = 1.0 / min_r
+            label = f"{_fmt_range(b_lo, b_hi)} faster"
+            return label if overall_winner == "B" else f"B {label}"
+        return f"{1.0 / min_r:.2f}x B – {max_r:.2f}x A"
+
+    if wins_a > 0 and wins_b > 0:
+        return f"{1.0 / min_r:.2f}x B – {max_r:.2f}x A"
+
+    if min_r >= 1.0:
+        if max_r < 1.01:
+            return "~1.00x (no clear edge)"
+        return f"{_fmt_range(min_r, max_r)} (trend: A)"
+    if max_r <= 1.0:
+        b_lo = 1.0 / max_r
+        b_hi = 1.0 / min_r
+        if b_hi < 1.01:
+            return "~1.00x (no clear edge)"
+        return f"{_fmt_range(b_lo, b_hi)} (trend: B)"
+    return f"{1.0 / min_r:.2f}x B – {max_r:.2f}x A"
+
+
+def format_run_compact(
+    result: RunResult,
+    *,
+    color: bool | None = None,
+    width: int | None = None,
+) -> str:
+    """Format a RunResult as a concise, at-a-glance terminal summary."""
+    use_color = resolve_color(stream=sys.stdout) if color is None else bool(color)
+    lines: list[str] = []
+    label_w = 13
+
+    if result.validation_passed is True:
+        corr = _style(
+            f"PASS ({result.cases_validated}/{result.cases_validated} cases)",
+            "1;32",
+            use_color=use_color,
+        )
+    elif result.validation_passed is False:
+        corr = _style(
+            f"FAIL ({result.cases_validated} case(s) checked)",
+            "1;31",
+            use_color=use_color,
+        )
+    else:
+        corr = _style("Skipped", "33", use_color=use_color)
+    lines.append(f"  {'CORRECTNESS':<{label_w}}{corr}")
+
+    if result.validation_passed is False:
+        scaling_summary = _style(
+            "Withheld (correctness failed)", "1;31", use_color=use_color
+        )
+    elif result.scaling:
+        primary = result.scaling[0]
+        text = _format_scaling_compact(primary)
+        code = "1;33" if primary.is_inconclusive else "1;32"
+        scaling_summary = _style(text, code, use_color=use_color)
+    else:
+        scaling_summary = _style("Not available", "33", use_color=use_color)
+    lines.append(f"  {'SCALING':<{label_w}}{scaling_summary}")
+
+    measured_peaks = [
+        m.memory.peak_bytes for m in result.measurements if m.memory.measured
+    ]
+    mem_text = (
+        f"Peak {_format_bytes_compact(max(measured_peaks))}"
+        if measured_peaks
+        else "Not available"
+    )
+    lines.append(f"  {'MEMORY':<{label_w}}{mem_text}")
+
+    if result.scaling:
+        rows = [
+            (sr.stratum, _format_scaling_compact(sr), sr.is_inconclusive)
+            for sr in result.scaling
+        ]
+        col1_w = max(len("Input type"), *(len(r[0]) for r in rows))
+        col2_w = max(len("Scaling"), *(len(r[1]) for r in rows))
+        natural_w = col1_w + 4 + col2_w
+        rule = "─" * _compact_rule_width(natural_w, width)
+        lines.append("")
+        lines.append("  " + _style("Scaling by input type", "1", use_color=use_color))
+        lines.append(f"  {_style(rule, '2', use_color=use_color)}")
+        lines.append(
+            f"  {_style('Input type'.ljust(col1_w), '1', use_color=use_color)}    "
+            f"{_style('Scaling', '1', use_color=use_color)}"
+        )
+        for stratum, text, is_inc in rows:
+            code = "33" if is_inc else "32"
+            lines.append(
+                f"  {stratum.ljust(col1_w)}    {_style(text, code, use_color=use_color)}"
+            )
+        lines.append(f"  {_style(rule, '2', use_color=use_color)}")
+
+    lines.append("")
+    lines.append(
+        "  " + _style("Run without --compact for the full report.", "2", use_color=use_color)
+    )
+    return "\n".join(lines) + "\n"
+
+
+def format_compare_compact(
+    result: CompareResult,
+    *,
+    color: bool | None = None,
+    width: int | None = None,
+) -> str:
+    """Format a CompareResult as a concise, at-a-glance terminal summary."""
+    use_color = resolve_color(stream=sys.stdout) if color is None else bool(color)
+    lines: list[str] = []
+    label_w = 14
+    diff = result.differential
+
+    # A. Correctness
+    if diff.passed:
+        count_text = (
+            f"({diff.cases_checked}/{diff.cases_checked} cases)"
+            if diff.cases_checked > 0
+            else "(0 cases)"
+        )
+        corr_str = _style(f"PASS {count_text}", "1;32", use_color=use_color)
+    else:
+        corr_str = _style(
+            f"FAIL ({diff.cases_checked} case(s) checked)",
+            "1;31",
+            use_color=use_color,
+        )
+    lines.append(f"  {'CORRECTNESS':<{label_w}}{corr_str}")
+
+    # B. Winner & Noise floor
+    if not diff.passed:
+        winner_str = _style(
+            "Withheld (correctness failed)", "1;31", use_color=use_color
+        )
+    elif result.overall_winner == "A" and result.overall_speedup is not None:
+        winner_str = _style(
+            f"A — {result.overall_speedup:.2f}x faster overall",
+            "1;32",
+            use_color=use_color,
+        )
+    elif result.overall_winner == "B" and result.overall_speedup is not None:
+        inv = 1.0 / max(result.overall_speedup, 1e-12)
+        winner_str = _style(
+            f"B — {inv:.2f}x faster overall",
+            "1;36",
+            use_color=use_color,
+        )
+    elif result.overall_winner == "mixed":
+        winner_str = _style(
+            "Mixed (no consistent winner)", "1;33", use_color=use_color
+        )
+    else:
+        winner_str = _style("Inconclusive", "1;33", use_color=use_color)
+    lines.append(f"  {'WINNER':<{label_w}}{winner_str}")
+
+    if result.aa_noise_floor is not None and math.isfinite(result.aa_noise_floor):
+        floor_str = f"{result.aa_noise_floor * 100:.1f}%"
+    else:
+        floor_str = "n/a"
+    lines.append(f"  {'NOISE FLOOR':<{label_w}}{floor_str}")
+
+    # C. Performance by input type
+    ordered_strata: list[str] = []
+    seen_strata: set[str] = set()
+    for st in result.config.strata:
+        if st not in seen_strata:
+            ordered_strata.append(st)
+            seen_strata.add(st)
+    for entry in result.comparisons:
+        if entry.stratum not in seen_strata:
+            ordered_strata.append(entry.stratum)
+            seen_strata.add(entry.stratum)
+
+    grouped: dict[str, list[ComparisonEntry]] = {st: [] for st in ordered_strata}
+    for entry in result.comparisons:
+        grouped[entry.stratum].append(entry)
+
+    perf_rows: list[tuple[str, str, str, str | None]] = []
+    for st in ordered_strata:
+        entries = grouped[st]
+        if not entries:
+            continue
+        if not diff.passed:
+            perf_rows.append((st, "withheld", "Withheld", "1;31"))
+            continue
+        ratios = [
+            e.speedup_a_over_b
+            for e in entries
+            if math.isfinite(e.speedup_a_over_b) and e.speedup_a_over_b > 0.0
+        ]
+        wins_a = sum(
+            1 for e in entries if e.statistically_meaningful and e.faster == "A"
+        )
+        wins_b = sum(
+            1 for e in entries if e.statistically_meaningful and e.faster == "B"
+        )
+        total = len(entries)
+        result_text = _format_stratum_result(
+            ratios,
+            wins_a=wins_a,
+            wins_b=wins_b,
+            overall_winner=result.overall_winner,
+        )
+        if wins_a > 0 and wins_b == 0:
+            verdict_text = f"A wins {wins_a}/{total}"
+            verdict_code: str | None = "1;32"
+        elif wins_b > 0 and wins_a == 0:
+            verdict_text = f"B wins {wins_b}/{total}"
+            verdict_code = "1;36"
+        elif wins_a > 0 and wins_b > 0:
+            verdict_text = f"Mixed ({wins_a}A/{wins_b}B of {total})"
+            verdict_code = "1;33"
+        else:
+            verdict_text = "Inconclusive"
+            verdict_code = "33"
+        perf_rows.append((st, result_text, verdict_text, verdict_code))
+
+    if perf_rows:
+        col1_w = max(len("Input type"), *(len(r[0]) for r in perf_rows))
+        col2_w = max(len("Result"), *(len(r[1]) for r in perf_rows))
+        col3_w = max(len("Verdict"), *(len(r[2]) for r in perf_rows))
+        gap = "    "
+        natural_w = col1_w + len(gap) + col2_w + len(gap) + col3_w
+        rule = "─" * _compact_rule_width(natural_w, width)
+        lines.append("")
+        lines.append(
+            "  " + _style("Performance by input type", "1", use_color=use_color)
+        )
+        lines.append(f"  {_style(rule, '2', use_color=use_color)}")
+        lines.append(
+            f"  {_style('Input type'.ljust(col1_w), '1', use_color=use_color)}{gap}"
+            f"{_style('Result'.ljust(col2_w), '1', use_color=use_color)}{gap}"
+            f"{_style('Verdict', '1', use_color=use_color)}"
+        )
+        for st, res_txt, v_txt, v_code in perf_rows:
+            styled_v = _style(v_txt, v_code, use_color=use_color) if v_code else v_txt
+            lines.append(
+                f"  {st.ljust(col1_w)}{gap}{res_txt.ljust(col2_w)}{gap}{styled_v}"
+            )
+        lines.append(f"  {_style(rule, '2', use_color=use_color)}")
+
+    # D. Scaling
+    map_a = {sr.stratum: sr for sr in result.scaling_a}
+    map_b = {sr.stratum: sr for sr in result.scaling_b}
+    scaling_strata: list[str] = []
+    for st in ordered_strata:
+        if st in map_a or st in map_b:
+            scaling_strata.append(st)
+    for st in [*map_a.keys(), *map_b.keys()]:
+        if st not in scaling_strata:
+            scaling_strata.append(st)
+
+    lines.append("")
+    lines.append("  " + _style("SCALING", "1", use_color=use_color))
+    if not scaling_strata:
+        lines.append(f"  {'Not available':<{label_w}}")
+    else:
+        sc_col_w = max(len("Input type"), *(len(st) for st in scaling_strata))
+        if perf_rows:
+            sc_col_w = max(sc_col_w, *(len(r[0]) for r in perf_rows))
+        for st in scaling_strata:
+            sr_a = map_a.get(st)
+            sr_b = map_b.get(st)
+            txt_a = _format_scaling_compact(sr_a)
+            txt_b = _format_scaling_compact(sr_b)
+            if sr_a is not None and sr_b is not None:
+                if txt_a == txt_b:
+                    sc_text = txt_a
+                    sc_code = "33" if sc_text == "Inconclusive" else "32"
+                else:
+                    sc_text = f"A: {txt_a}  |  B: {txt_b}"
+                    sc_code = ""
+            elif sr_a is not None:
+                sc_text = txt_a
+                sc_code = "33" if sc_text == "Inconclusive" else "32"
+            else:
+                sc_text = txt_b
+                sc_code = "33" if sc_text == "Inconclusive" else "32"
+            styled_sc = _style(sc_text, sc_code, use_color=use_color) if sc_code else sc_text
+            lines.append(f"  {st.ljust(sc_col_w)}    {styled_sc}")
+
+    # E. Memory
+    mem_verdict = (
+        "Withheld"
+        if not diff.passed
+        else _compare_memory_verdict(result.comparisons)
+    )
+    lines.append("")
+    lines.append(f"  {'Memory':<{label_w}}{mem_verdict}")
+
+    lines.append("")
+    lines.append(
+        "  " + _style("Run without --compact for the full report.", "2", use_color=use_color)
+    )
     return "\n".join(lines) + "\n"
 
 

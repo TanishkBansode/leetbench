@@ -104,6 +104,18 @@ class LoadedConfig:
     validate_fn: Callable[..., bool] | None = None
     compare_outputs_fn: Callable[..., bool] | None = None
     sizes_explicit: bool = True
+    config_ref: dict[str, Any] | None = None
+    problem_id: int | None = None
+    problem_slug: str | None = None
+    official_constraints: dict[str, Any] | None = None
+    min_n: int = 1
+    official_max_n: int | None = None
+    dataset_cases: tuple[dict[str, Any], ...] | None = None
+    unordered: bool = False
+    tier: str | None = None
+    source: str | None = None
+    param_types: tuple[str, ...] = ()
+    return_type: str | None = None
 
 
 @dataclass(slots=True)
@@ -119,6 +131,12 @@ class ConfigSummary:
     has_compare_outputs: bool
     input_type: str | None
     sizes_explicit: bool = True
+    config_ref: dict[str, Any] | None = None
+    problem_id: int | None = None
+    problem_slug: str | None = None
+    official_constraints: dict[str, Any] | None = None
+    tier: str | None = None
+    source: str | None = None
 
 
 @dataclass(slots=True)

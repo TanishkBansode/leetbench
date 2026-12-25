@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import random
+
+from leetbench.generators import DEFAULT_STRATA, gen_list, validate_stratum
+from leetbench.problems.spec import ProblemSpec
+from leetbench.validators import validate_move_zeroes
+
+_STANDALONE_IMPORTS: tuple[str, ...] = (
+    "from leetbench.generators import gen_list, validate_stratum",
+)
+
+
+def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[list[int]]:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise ValueError(f"n must be an integer >= 1 for move-zeroes, got {n!r}")
+    validate_stratum(stratum)
+
+    if stratum == "degenerate":
+        return ([0] * n,)
+
+    nums = gen_list(n, rng, stratum, low=-1000, high=1000)
+    if stratum == "adversarial":
+        half = n // 2
+        for i in range(half):
+            nums[i] = 0
+    elif stratum == "random":
+        for i in range(n):
+            if rng.random() < 0.3:
+                nums[i] = 0
+    return (nums,)
+
+
+PROBLEM_SPEC = ProblemSpec(
+    id=283,
+    slug="move-zeroes",
+    title="Move Zeroes",
+    difficulty="Easy",
+    kind="two-pointers",
+    tags=("array", "two-pointers"),
+    lists=("top-interview-150",),
+    aliases=("move_zeroes", "moveZeroes"),
+    method="moveZeroes",
+    param_names=("nums",),
+    param_types=("List[int]",),
+    return_type="None",
+    prelude=(),
+    input_type="integer_list",
+    n_meaning="length of nums",
+    official_constraints={
+        "min_n": 1,
+        "max_n": 10_000,
+        "val_min": -(2**31),
+        "val_max": 2**31 - 1,
+    },
+    min_n=1,
+    official_max_n=10_000,
+    default_sizes=(250, 1000, 4000, 10000),
+    strata=DEFAULT_STRATA,
+    generate=generate,
+    validate=validate_move_zeroes,
+    compare_outputs=None,
+    recursive_prone=False,
+    standalone_imports=_STANDALONE_IMPORTS,
+)

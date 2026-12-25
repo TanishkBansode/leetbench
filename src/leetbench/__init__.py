@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from leetbench import generators
+from leetbench import generators, validators
 from leetbench.analysis import (
     OPCODE_NOTE,
     analyze_ast,
     fit_complexity,
     fit_opcode_scaling,
 )
+from leetbench.config_api import BenchmarkConfig, Stratum
+from leetbench.datasets.cache import is_split_cached, sync_dataset_cache
 from leetbench.discovery import (
     DEFAULT_ADAPTIVE_SIZES,
     discover_config,
@@ -40,8 +42,19 @@ from leetbench.models import (
     SolutionInfo,
     TimingStats,
 )
+from leetbench.problems import (
+    ProblemMeta,
+    ProblemNotFoundError,
+    ProblemSpec,
+    get_problem,
+    list_problems,
+    parse_leetcode_url,
+    resolve_problem_ref,
+)
 from leetbench.reporting import (
+    format_compare_compact,
     format_compare_report,
+    format_run_compact,
     format_run_report,
     to_json_dict,
 )
@@ -59,10 +72,37 @@ from leetbench.structures import (
     tree_to_list,
     values_equal,
 )
+from leetbench.templates import (
+    TemplateMeta,
+    TemplateNotFoundError,
+    get_template,
+    get_template_meta,
+    list_templates,
+)
 
 __all__ = [
     # Version / submodules
     "generators",
+    "validators",
+    # Custom config & strata API
+    "Stratum",
+    "BenchmarkConfig",
+    # Curated & dataset problem presets
+    "ProblemMeta",
+    "ProblemSpec",
+    "ProblemNotFoundError",
+    "get_problem",
+    "list_problems",
+    "resolve_problem_ref",
+    "parse_leetcode_url",
+    "is_split_cached",
+    "sync_dataset_cache",
+    # Tier-3 templates
+    "TemplateMeta",
+    "TemplateNotFoundError",
+    "get_template",
+    "get_template_meta",
+    "list_templates",
     # Exceptions
     "LeetBenchError",
     "ConfigValidationError",
@@ -117,6 +157,8 @@ __all__ = [
     "compare_solutions",
     # Reporting
     "format_run_report",
+    "format_run_compact",
     "format_compare_report",
+    "format_compare_compact",
     "to_json_dict",
 ]
