@@ -8,6 +8,7 @@ from typing import Any
 from leetbench.structures import (
     ListNode,
     TreeNode,
+    _node_kind,
     linked_list_has_cycle,
     linked_list_to_list,
 )
@@ -23,19 +24,45 @@ def is_int_list(val: Any) -> bool:
     return isinstance(val, list) and all(is_strict_int(x) for x in val)
 
 
+def _is_ascii_letter(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+
+
 def _canon_key(val: Any) -> tuple[Any, ...]:
     """Iteratively convert arbitrary values into sortable, hashable canonical keys."""
     root_holder: list[Any] = [None]
     stack: list[tuple[Any, ...]] = [(0, val, root_holder, 0)]
-    seen: set[int] = set()
+    active_depth: dict[int, tuple[int, int]] = {}
+    depth = 0
 
     while stack:
         frame = stack.pop()
         op = frame[0]
         if op == 1:
             _, obj_id, tag, buf, dst, idx = frame
-            seen.discard(obj_id)
-            dst[idx] = (tag, tuple(buf))
+            active_depth.pop(obj_id, None)
+            depth -= 1
+            if tag in ("8_dict", "8_set", "8_frozenset"):
+                dst[idx] = (tag, tuple(sorted(buf)))
+            else:
+                dst[idx] = (tag, tuple(buf))
+            continue
+        if op == 2:
+            _, pair_buf, dst, idx = frame
+            dst[idx] = ("pair", pair_buf[0], pair_buf[1])
+            continue
+        if op == 3:
+            _, obj_id, kind_tag, buf, dst, idx = frame
+            active_depth.pop(obj_id, None)
+            depth -= 1
+            dst[idx] = (kind_tag, tuple(buf))
+            continue
+        if op == 4:
+            _, chain_ids, cycle_ref, vals_buf, dst, idx = frame
+            for cid in chain_ids:
+                active_depth.pop(cid, None)
+            depth -= 1
+            dst[idx] = ("8_listnode", tuple(vals_buf), cycle_ref)
             continue
 
         _, item, dst, idx = frame
@@ -56,17 +83,101 @@ def _canon_key(val: Any) -> tuple[Any, ...]:
             dst[idx] = ("5_none", 0)
         elif isinstance(item, (list, tuple)):
             obj_id = id(item)
-            if obj_id in seen:
-                dst[idx] = ("6_cycle", obj_id)
+            if obj_id in active_depth:
+                dst[idx] = ("6_cycle", active_depth[obj_id])
                 continue
-            seen.add(obj_id)
+            active_depth[obj_id] = (depth, 0)
+            depth += 1
             tag = "6_list" if isinstance(item, list) else "7_tuple"
             buf = [None] * len(item)
             stack.append((1, obj_id, tag, buf, dst, idx))
             for i in range(len(item) - 1, -1, -1):
                 stack.append((0, item[i], buf, i))
+        elif isinstance(item, dict):
+            obj_id = id(item)
+            if obj_id in active_depth:
+                dst[idx] = ("6_cycle", active_depth[obj_id])
+                continue
+            active_depth[obj_id] = (depth, 0)
+            depth += 1
+            entries = list(item.items())
+            buf = [None] * len(entries)
+            stack.append((1, obj_id, "8_dict", buf, dst, idx))
+            for i in range(len(entries) - 1, -1, -1):
+                k, v = entries[i]
+                pair_buf: list[Any] = [None, None]
+                stack.append((2, pair_buf, buf, i))
+                stack.append((0, v, pair_buf, 1))
+                stack.append((0, k, pair_buf, 0))
+        elif isinstance(item, (set, frozenset)):
+            elems = list(item)
+            buf = [None] * len(elems)
+            tag = "8_set" if isinstance(item, set) else "8_frozenset"
+            obj_id = id(item)
+            active_depth[obj_id] = (depth, 0)
+            depth += 1
+            stack.append((1, obj_id, tag, buf, dst, idx))
+            for i in range(len(elems) - 1, -1, -1):
+                stack.append((0, elems[i], buf, i))
         else:
-            dst[idx] = ("9_other", type(item).__qualname__, repr(item))
+            nk = _node_kind(item)
+            if nk is not None:
+                obj_id = id(item)
+                if obj_id in active_depth:
+                    dst[idx] = ("6_cycle", active_depth[obj_id])
+                    continue
+                if nk == "list":
+                    chain_nodes: list[Any] = []
+                    chain_ids: list[int] = []
+                    local_pos: dict[int, int] = {}
+                    cycle_ref: tuple[str, int, int] = ("none", -1, -1)
+                    curr: Any = item
+                    while curr is not None:
+                        if _node_kind(curr) != "list":
+                            break
+                        cid = id(curr)
+                        if cid in local_pos:
+                            cycle_ref = ("self", depth, local_pos[cid])
+                            break
+                        if cid in active_depth:
+                            outer_d, outer_p = active_depth[cid]
+                            cycle_ref = ("outer", outer_d, outer_p)
+                            break
+                        pos = len(chain_nodes)
+                        local_pos[cid] = pos
+                        active_depth[cid] = (depth, pos)
+                        chain_ids.append(cid)
+                        chain_nodes.append(curr)
+                        curr = curr.next
+                    depth += 1
+                    vals_buf: list[Any] = [None] * len(chain_nodes)
+                    if curr is not None and cycle_ref[0] == "none":
+                        # Non-list tail sentinel stored explicitly
+                        vals_buf.append(None)
+                        stack.append((4, chain_ids, ("tail", 0, 1), vals_buf, dst, idx))
+                        stack.append((0, curr, vals_buf, len(chain_nodes)))
+                    else:
+                        stack.append((4, chain_ids, cycle_ref, vals_buf, dst, idx))
+                    for i in range(len(chain_nodes) - 1, -1, -1):
+                        stack.append((0, chain_nodes[i].val, vals_buf, i))
+                    continue
+                active_depth[obj_id] = (depth, 0)
+                depth += 1
+                if nk == "tree":
+                    buf = [None, None, None]
+                    stack.append((3, obj_id, "8_treenode", buf, dst, idx))
+                    stack.append((0, item.right, buf, 2))
+                    stack.append((0, item.left, buf, 1))
+                    stack.append((0, item.val, buf, 0))
+                else:
+                    nbrs = item.neighbors if item.neighbors is not None else ()
+                    buf = [None] * (1 + len(nbrs))
+                    stack.append((3, obj_id, "8_graphnode", buf, dst, idx))
+                    for i in range(len(nbrs) - 1, -1, -1):
+                        stack.append((0, nbrs[i], buf, i + 1))
+                    stack.append((0, item.val, buf, 0))
+            else:
+                dst[idx] = ("9_other", type(item).__qualname__, repr(item))
 
     return root_holder[0]
 
@@ -395,7 +506,6 @@ def validate_bst(inputs: tuple[TreeNode | None], output: Any) -> bool:
             return False
         if prev_val is not None and curr.val <= prev_val:
             is_valid = False
-            break
         prev_val = curr.val
         curr = curr.right
 
@@ -708,7 +818,7 @@ def validate_letter_case_permutation(inputs: tuple[str], output: Any) -> bool:
     (s,) = inputs
     if not isinstance(output, list):
         return False
-    expected_count = 1 << sum(1 for ch in s if ch.isalpha())
+    expected_count = 1 << sum(1 for ch in s if _is_ascii_letter(ch))
     if len(output) != expected_count:
         return False
 
@@ -717,8 +827,8 @@ def validate_letter_case_permutation(inputs: tuple[str], output: Any) -> bool:
         if not isinstance(item, str) or len(item) != len(s) or item in seen:
             return False
         for c_out, c_src in zip(item, s):
-            if c_src.isalpha():
-                if not (c_out.isalpha() and c_out.lower() == c_src.lower()):
+            if _is_ascii_letter(c_src):
+                if not (_is_ascii_letter(c_out) and c_out.lower() == c_src.lower()):
                     return False
             elif c_out != c_src:
                 return False

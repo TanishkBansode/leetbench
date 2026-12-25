@@ -628,6 +628,53 @@ def load_config(
             )
         input_type = raw_input_type
 
+    tier: str | None = None
+    if hasattr(module, "TIER") and getattr(module, "TIER") is not None:
+        raw_tier = getattr(module, "TIER")
+        if not isinstance(raw_tier, str) or not raw_tier.strip():
+            raise ConfigValidationError(
+                f"'TIER' in {resolved} must be a non-empty string or None"
+            )
+        tier = raw_tier
+
+    source: str | None = None
+    if hasattr(module, "SOURCE") and getattr(module, "SOURCE") is not None:
+        raw_source = getattr(module, "SOURCE")
+        if not isinstance(raw_source, str) or not raw_source.strip():
+            raise ConfigValidationError(
+                f"'SOURCE' in {resolved} must be a non-empty string or None"
+            )
+        source = raw_source
+
+    param_types: tuple[str, ...] = ()
+    if hasattr(module, "PARAM_TYPES") and getattr(module, "PARAM_TYPES") is not None:
+        raw_ptypes = getattr(module, "PARAM_TYPES")
+        if not isinstance(raw_ptypes, (list, tuple)) or any(
+            not isinstance(pt, str) for pt in raw_ptypes
+        ):
+            raise ConfigValidationError(
+                f"'PARAM_TYPES' in {resolved} must be a list or tuple of strings"
+            )
+        param_types = tuple(raw_ptypes)
+
+    return_type: str | None = None
+    if hasattr(module, "RETURN_TYPE") and getattr(module, "RETURN_TYPE") is not None:
+        raw_rtype = getattr(module, "RETURN_TYPE")
+        if not isinstance(raw_rtype, str):
+            raise ConfigValidationError(
+                f"'RETURN_TYPE' in {resolved} must be a string or None"
+            )
+        return_type = raw_rtype
+
+    unordered_flag = False
+    if hasattr(module, "UNORDERED") and getattr(module, "UNORDERED") is not None:
+        raw_unordered = getattr(module, "UNORDERED")
+        if not isinstance(raw_unordered, bool):
+            raise ConfigValidationError(
+                f"'UNORDERED' in {resolved} must be a bool or None"
+            )
+        unordered_flag = raw_unordered
+
     return LoadedConfig(
         file_path=str(resolved),
         sizes=final_sizes,
@@ -646,6 +693,11 @@ def load_config(
         official_constraints=official_constraints,
         min_n=min_n,
         official_max_n=official_max_n,
+        unordered=unordered_flag,
+        tier=tier,
+        source=source,
+        param_types=param_types,
+        return_type=return_type,
     )
 
 
@@ -751,16 +803,12 @@ def _apply_unordered_to_loaded(
         return loaded
     if loaded.compare_outputs_fn is not None:
         return dataclasses.replace(loaded, unordered=True)
-    from leetbench.validators import (
-        compare_unordered_elements,
-        compare_unordered_lists_of_lists,
-    )
+    from leetbench.problems.spec import _select_unordered_comparator
 
-    ret_norm = (loaded.return_type or "").strip().lower().replace(" ", "")
-    cmp_fn = (
-        compare_unordered_lists_of_lists
-        if ret_norm.startswith("list[list[")
-        else compare_unordered_elements
+    cmp_fn = _select_unordered_comparator(
+        loaded.return_type or "",
+        input_type=loaded.input_type,
+        slug=loaded.problem_slug,
     )
     return dataclasses.replace(
         loaded,

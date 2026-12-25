@@ -30,11 +30,17 @@ def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[TreeN
 
     if stratum == "adversarial":
         root = gen_bst(n, rng, "random")
-        if root is not None and root.right is not None:
-            curr = root.right
-            while curr.left is not None:
-                curr = curr.left
-            curr.val = root.val - 1
+        if root is not None:
+            if root.right is not None:
+                curr = root.right
+                while curr.left is not None:
+                    curr = curr.left
+                curr.val = root.val - 1
+            elif root.left is not None:
+                curr = root.left
+                while curr.right is not None:
+                    curr = curr.right
+                curr.val = root.val + 1
         return (root,)
 
     if rng.random() < 0.5:

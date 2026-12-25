@@ -380,3 +380,28 @@ class Solution:
     warnings = analyze_ast(sol_path)
     linear_membership = [w for w in warnings if w.code == "LOOP_LINEAR_MEMBERSHIP"]
     assert linear_membership == []
+
+
+def test_fit_complexity_applies_iqr_guard_when_bootstrap_is_skipped() -> None:
+    pts = [(100, 1000.0), (200, 2000.0), (400, 4000.0), (800, 8000.0)]
+    noisy_iqrs = [600.0, 1200.0, 2400.0, 4800.0]
+
+    # < 3 raw samples per size skips bootstrap -> IQR noise guard must still fire
+    res_small = fit_complexity(
+        pts,
+        iqrs_ns=noisy_iqrs,
+        raw_samples_ns=[[900.0, 1100.0]] * 4,
+    )
+    assert res_small.is_inconclusive is True
+    assert "noise" in res_small.reason.lower()
+
+    # bootstrap_iterations=0 skips bootstrap -> IQR noise guard must still fire
+    res_noboot = fit_complexity(
+        pts,
+        iqrs_ns=noisy_iqrs,
+        raw_samples_ns=[[900.0, 1000.0, 1100.0]] * 4,
+        bootstrap_iterations=0,
+    )
+    assert res_noboot.is_inconclusive is True
+    assert "noise" in res_noboot.reason.lower()
+

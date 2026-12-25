@@ -902,3 +902,85 @@ def generate(n, rng):
     )
     with pytest.raises(ConfigValidationError, match="arity mismatch"):
         run_benchmark(sol, cfg_bad_arity, samples=2, warmup=0, profile=False)
+
+
+def test_audit_regressions_majority_threshold_opcodes_and_aa_noise_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from leetbench import runner as runner_mod
+
+    mem = MemoryStats(measured=True, current_bytes=0, peak_bytes=0, note="tracemalloc")
+
+    def _entry(faster: str, meaningful: bool, speedup: float) -> Any:
+        t_a = TimingStats(5, 1000.0, 10.0, 995.0, 1005.0, 990.0, 1010.0, 1010.0, [1000.0] * 5, 10)
+        t_b = TimingStats(5, 1500.0, 10.0, 1495.0, 1505.0, 1490.0, 1510.0, 1510.0, [1500.0] * 5, 10)
+        return runner_mod.ComparisonEntry(
+            size=100,
+            stratum="random",
+            stats_a=t_a,
+            stats_b=t_b,
+            memory_a=mem,
+            memory_b=mem,
+            speedup_a_over_b=speedup,
+            faster=faster,
+            statistically_meaningful=meaningful,
+            note="test",
+        )
+
+    win_a = _entry("A", True, 1.5)
+    inc = _entry("inconclusive", False, 1.0)
+
+    # Strict majority for even totals >= 4: 2/4 and 3/6 must be inconclusive
+    assert _compute_overall_verdict([win_a, win_a, inc, inc], 0.05)[0] == "inconclusive"
+    assert _compute_overall_verdict([win_a, win_a, win_a, inc], 0.05)[0] == "A"
+    assert _compute_overall_verdict([win_a] * 3 + [inc] * 3, 0.05)[0] == "inconclusive"
+    assert _compute_overall_verdict([win_a] * 4 + [inc] * 2, 0.05)[0] == "A"
+    assert _compute_overall_verdict([win_a], 0.05)[0] == "A"
+    assert _compute_overall_verdict([win_a, inc], 0.05)[0] == "inconclusive"
+    assert _compute_overall_verdict([win_a, win_a], 0.05)[0] == "A"
+    assert _compute_overall_verdict([win_a, win_a, inc], 0.05)[0] == "A"
+
+    # _run_opcodes_nonfatal preserves non-timeout error reasons
+    def _cfg_err(*a: Any, **kw: Any) -> dict[str, Any]:
+        raise ConfigValidationError("missing config file")
+
+    monkeypatch.setattr(runner_mod, "_invoke_worker", _cfg_err)
+    op_stats, ran = runner_mod._run_opcodes_nonfatal(
+        solution_path="s.py",
+        method="solve",
+        config_path="c.py",
+        config_ref=None,
+        recursion_limit=None,
+        size=10,
+        stratum="random",
+        seed=42,
+        timeout=5.0,
+        median_ns=100.0,
+        work_dir=tmp_path,
+        seq_id=1,
+        solution_label="solution",
+    )
+    assert ran is True and op_stats.measured is False
+    assert "ConfigValidationError" in op_stats.note and "missing config file" in op_stats.note
+    assert "settrace budget" not in op_stats.note
+
+    # _measure_aa_noise_floor reports fallback via progress on LeetBenchError
+    msgs: list[str] = []
+    floor = runner_mod._measure_aa_noise_floor(
+        sol_a_path="s.py",
+        method_a="solve",
+        config_path="c.py",
+        config_ref=None,
+        recursion_limit=None,
+        size=10,
+        stratum="random",
+        samples=5,
+        warmup=0,
+        seed=42,
+        timeout=5.0,
+        work_dir=tmp_path,
+        seq_id=2,
+        progress=msgs.append,
+    )
+    assert floor == 0.05
+    assert any("fallback" in m for m in msgs)

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
+import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -95,34 +98,43 @@ class Solution:
         return []
 '''
 
-_ROOT_DESCRIPTION = """Scientific local benchmarking CLI for Python LeetCode solutions.
+_ROOT_DESCRIPTION = """Scientific local benchmarking CLI for Python LeetCode solutions on macOS and Linux.
 
 Required files:
   - Solution file(s): Python module(s) defining `class Solution:` with a public method
     (use --method / --method-a / --method-b if multiple public methods exist).
-  - Benchmark config: `config.py` defining `generate(n, rng[, stratum]) -> tuple`
-    (optional `SIZES`, `STRATA`, `INPUT_TYPE`, `validate`, `compare_outputs`), or a
-    curated preset selected with `-p/--problem`.
-    When `--config` and `-p/--problem` are omitted, leetbench auto-discovers a nearby `config.py`."""
+  - Benchmark input source:
+    * `config.py` defining `generate(n, rng[, stratum]) -> tuple` (optional `SIZES`,
+      `STRATA`, `INPUT_TYPE`, `validate`, `compare_outputs`), or
+    * a Tier-1 curated / Tier-2 dataset preset selected with `-p/--problem`, or
+    * a Tier-3 stratified template selected with `--template`.
+    When `--config`, `-p/--problem`, and `--template` are omitted, leetbench
+    auto-discovers a nearby `config.py`."""
 
 _ROOT_EPILOG = """Examples:
-  # 1. Browse curated LeetCode problem presets
+  # 1. Browse presets (Tier-1 curated & Tier-2 dataset), sync cache, or list Tier-3 templates
   leetbench problems list --list blind-75
   leetbench problems show two-sum
+  leetbench problems sync --split test
+  leetbench templates list
 
-  # 2. Scaffold a ready-to-run config.py and sample solution.py (or from a preset)
+  # 2. Scaffold a ready-to-run config.py and sample solution.py
   leetbench init
   leetbench init my_problem -p two-sum
   leetbench init my_problem -p 21 --standalone
+  leetbench init my_problem --template tree --standalone
 
-  # 3. Benchmark a single solution (preset or nearby config.py)
+  # 3. Benchmark a single solution (compact summary, verbose logs, --unordered, --offline)
   leetbench run solution.py
-  leetbench run solution.py -p two-sum --sizes 100,500,2000
+  leetbench run solution.py -p two-sum --sizes 100,500,2000 --compact
+  leetbench run solution.py -p 42 --offline -v
+  leetbench run solution.py --template array --sizes 50,200,800
   leetbench run solution.py --config config.py --samples 20 --no-color
 
   # 4. Compare two solutions head-to-head with differential testing
   leetbench compare fast.py slow.py
-  leetbench compare fast.py slow.py -p two-sum --json > report.json"""
+  leetbench compare fast.py slow.py -p two-sum --json > report.json
+  leetbench compare fast.py slow.py --template array-target --unordered"""
 
 _INIT_EPILOG = """Examples:
   leetbench init
@@ -269,6 +281,12 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         "--compact",
         action="store_true",
         help="Show a concise, at-a-glance summary report instead of the full report.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print every individual step-by-step progress line to stderr.",
     )
     parser.add_argument(
         "--no-color",
@@ -471,6 +489,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Re-ingest split(s) even if already cached.",
     )
     problems_sync_parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print every individual step-by-step progress line to stderr.",
+    )
+    problems_sync_parser.add_argument(
         "--no-color",
         action="store_true",
         help="Disable ANSI color output.",
@@ -566,17 +590,152 @@ def _err(message: str, *, hint: str | None = None) -> None:
         print(f"Hint: {hint}", file=sys.stderr)
 
 
-def _make_progress_printer(*, no_color: bool) -> Callable[[str], None]:
-    use_color = resolve_color(no_color=no_color, stream=sys.stderr)
+_SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
-    def _emit(msg: str) -> None:
-        line = f"[leetbench] {msg}"
-        if use_color:
+_PHASE_SUMMARIES: tuple[tuple[str, str], ...] = (
+    ("Differential check (", "Running differential correctness checks..."),
+    ("Validating correctness (", "Validating correctness..."),
+    ("Measuring A/B pair (", "Measuring A/B pairs..."),
+    ("Measuring runtime & memory (", "Measuring runtime & memory..."),
+    ("Counted Python opcodes (", "Counting Python opcodes..."),
+    ("Measuring A/A noise floor (", "Measuring A/A noise floor..."),
+    ("Profiling hotspots (", "Profiling hotspots..."),
+    ("Validating solution_a against static dataset", "Validating against static dataset cases..."),
+    ("Validating solution_b against static dataset", "Validating against static dataset cases..."),
+    ("Stopping adaptive ladder after ", "Stopping adaptive ladder within budget..."),
+)
+
+
+def _terminal_width(stream: Any, fallback: int = 80) -> int:
+    try:
+        fd = stream.fileno()
+        return max(1, os.get_terminal_size(fd).columns)
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return fallback
+
+
+def _collapse_phase_label(msg: str) -> str:
+    for prefix, summary in _PHASE_SUMMARIES:
+        if msg.startswith(prefix):
+            return summary
+    return msg
+
+
+class _ProgressPrinter:
+    """Compact progress reporter for stderr.
+
+    - verbose=True: emits every individual step line verbatim.
+    - Interactive TTY (not verbose): overwrites one live status line in place
+      and collapses it to a single completion line when finished. Uses ANSI
+      line-clear (\\x1b[2K) only when color/ANSI is enabled; otherwise uses plain
+      carriage return with space padding.
+    - Non-TTY (not verbose): deduplicates repeated per-size/stratum steps into
+      one line per major phase.
+    """
+
+    def __init__(
+        self,
+        *,
+        no_color: bool,
+        verbose: bool = False,
+        stream: Any = None,
+    ) -> None:
+        self._stream = sys.stderr if stream is None else stream
+        self._verbose = bool(verbose)
+        self._use_color = resolve_color(no_color=no_color, stream=self._stream)
+        self._is_tty = bool(
+            not self._verbose
+            and hasattr(self._stream, "isatty")
+            and self._stream.isatty()
+            and os.environ.get("TERM") != "dumb"
+        )
+        self._start = time.monotonic()
+        self._frame = 0
+        self._seen_phases: set[str] = set()
+        self._line_active = False
+        self._last_len = 0
+
+    def __call__(self, msg: str) -> None:
+        if self._verbose:
+            line = f"[leetbench] {msg}"
+            if self._use_color:
+                line = f"\x1b[2m{line}\x1b[0m"
+            self._stream.write(line + "\n")
+            self._stream.flush()
+            return
+
+        if self._is_tty:
+            elapsed = time.monotonic() - self._start
+            cols = _terminal_width(self._stream)
+            spinner = (
+                _SPINNER_FRAMES[self._frame % len(_SPINNER_FRAMES)]
+                if self._use_color
+                else "-"
+            )
+            self._frame += 1
+            text = f"{spinner} [leetbench] {msg} ({elapsed:.1f}s)"
+            if cols > 10 and len(text) >= cols:
+                text = text[: cols - 4] + "..."
+            if self._use_color:
+                self._stream.write(f"\r\x1b[2K\x1b[2m{text}\x1b[0m")
+            else:
+                pad = " " * max(0, self._last_len - len(text))
+                self._stream.write(f"\r{text}{pad}")
+            self._last_len = len(text)
+            self._stream.flush()
+            self._line_active = True
+            return
+
+        phase = _collapse_phase_label(msg)
+        if phase in self._seen_phases:
+            return
+        self._seen_phases.add(phase)
+        line = f"[leetbench] {phase}"
+        if self._use_color:
             line = f"\x1b[2m{line}\x1b[0m"
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
+        self._stream.write(line + "\n")
+        self._stream.flush()
 
-    return _emit
+    def finish(self, *, ok: bool = True) -> None:
+        if self._verbose:
+            return
+        elapsed = time.monotonic() - self._start
+        if self._is_tty:
+            if not ok:
+                if self._line_active:
+                    if self._use_color:
+                        self._stream.write("\r\x1b[2K")
+                    else:
+                        self._stream.write(f"\r{' ' * self._last_len}\r")
+                    self._stream.flush()
+                    self._line_active = False
+                    self._last_len = 0
+                return
+            prefix = "✓ " if self._use_color else ""
+            summary = f"{prefix}[leetbench] Done in {elapsed:.1f}s (pass -v for step-by-step logs)"
+            if self._use_color:
+                self._stream.write(f"\r\x1b[2K\x1b[2m{summary}\x1b[0m\n")
+            else:
+                pad = " " * max(0, self._last_len - len(summary))
+                self._stream.write(f"\r{summary}{pad}\n")
+            self._stream.flush()
+            self._line_active = False
+            self._last_len = 0
+            return
+        if ok:
+            summary = f"[leetbench] Done in {elapsed:.1f}s (pass -v for step-by-step logs)"
+            if self._use_color:
+                summary = f"\x1b[2m{summary}\x1b[0m"
+            self._stream.write(summary + "\n")
+            self._stream.flush()
+
+
+def _make_progress_printer(
+    *,
+    no_color: bool,
+    verbose: bool = False,
+) -> _ProgressPrinter:
+    return _ProgressPrinter(no_color=no_color, verbose=verbose)
 
 
 def _parse_strata(raw: str | None) -> list[str] | None:
@@ -639,7 +798,7 @@ def _validate_common_args(
     list[str] | None,
     list[int] | None,
     Path | ProblemSpec | dict[str, Any],
-    ProblemSpec | None,
+    str | None,
 ]:
     if args.samples < 1:
         raise ValueError(f"--samples must be >= 1, got {args.samples}")
@@ -672,11 +831,11 @@ def _validate_common_args(
     else:
         sol_paths = []
 
+    default_method: str | None = None
     if args.config is not None:
         config_target: Path | ProblemSpec | dict[str, Any] = _validate_existing_file(
             args.config, "Config"
         )
-        spec: ProblemSpec | None = None
     elif args.problem is not None:
         from leetbench.problems import get_problem
 
@@ -687,6 +846,7 @@ def _validate_common_args(
             unordered=bool(args.unordered),
         )
         config_target = spec
+        default_method = spec.method
     elif args.template is not None:
         from leetbench.templates import get_template_meta
 
@@ -696,12 +856,11 @@ def _validate_common_args(
             "template": tpl_meta.name,
             "unordered": bool(args.unordered),
         }
-        spec = None
+        default_method = tpl_meta.method
     else:
         config_target = discover_config(sol_paths)
-        spec = None
 
-    return parsed_strata, parsed_sizes, config_target, spec
+    return parsed_strata, parsed_sizes, config_target, default_method
 
 
 def _emit_output(
@@ -813,48 +972,123 @@ def _handle_init(args: argparse.Namespace) -> int:
         return 2
 
     spec: ProblemSpec | None = None
+    meta_header: tuple[int, str, str] | None = None
     tpl_label: str | None = None
 
     if args.problem is not None:
-        from leetbench.config_api import BenchmarkConfig
-        from leetbench.problems import ProblemNotFoundError, get_problem
-
-        try:
-            spec = get_problem(
-                args.problem,
-                offline=bool(args.offline),
-                include_cases=False,
-            )
-        except ProblemNotFoundError as exc:
-            _err(
-                str(exc),
-                hint="Run 'leetbench problems list' to inspect available presets.",
-            )
-            return 2
-        except ConfigValidationError as exc:
-            _err(
-                str(exc),
-                hint="Verify the preset plugin, dataset cache, or problem reference.",
-            )
-            return 3
-        if not args.force and config_path.exists() and solution_path.exists():
-            _err(
-                f"Refusing to overwrite existing files: {config_path}, {solution_path}",
-                hint="Re-run with --force to overwrite, or target a different directory / --solution-name.",
-            )
-            return 2
-        config_content = BenchmarkConfig.from_preset(
-            spec.slug,
-            offline=bool(args.offline),
-            include_cases=False,
-        ).to_config_py(standalone=bool(args.standalone))
-        solution_content = _render_solution_stub(
-            spec.method,
-            spec.param_names,
-            spec.param_types,
-            spec.return_type,
-            spec.prelude,
+        from leetbench.problems import (
+            ProblemNotFoundError,
+            get_problem,
+            resolve_problem_ref,
         )
+
+        meta = None
+        try:
+            meta = resolve_problem_ref(args.problem)
+        except ProblemNotFoundError:
+            meta = None
+
+        if meta is not None and meta.tier == "dataset" and not args.standalone:
+            from leetbench.datasets.spec import validate_supported_param_types
+            from leetbench.generators import DEFAULT_STRATA
+
+            try:
+                norm_types = validate_supported_param_types(
+                    meta.param_types, slug=meta.slug
+                )
+            except ConfigValidationError as exc:
+                _err(
+                    str(exc),
+                    hint="Verify the preset plugin, dataset cache, or problem reference.",
+                )
+                return 3
+            if not args.force and config_path.exists() and solution_path.exists():
+                _err(
+                    f"Refusing to overwrite existing files: {config_path}, {solution_path}",
+                    hint="Re-run with --force to overwrite, or target a different directory / --solution-name.",
+                )
+                return 2
+            input_type = ", ".join(norm_types) if norm_types else "dataset"
+            oc = {
+                "source": meta.source,
+                "split": meta.split,
+                "case_count": meta.case_count,
+            }
+            config_content = "\n".join(
+                [
+                    "from __future__ import annotations",
+                    "",
+                    "import random",
+                    "from typing import Any",
+                    "",
+                    "from leetbench.problems import get_problem",
+                    "",
+                    f"PROBLEM_ID = {meta.id!r}",
+                    f"PROBLEM_SLUG = {meta.slug!r}",
+                    f"TIER = {meta.tier!r}",
+                    f"SOURCE = {meta.source!r}",
+                    f"PARAM_TYPES = {norm_types!r}",
+                    f"RETURN_TYPE = {meta.return_type!r}",
+                    f"INPUT_TYPE = {input_type!r}",
+                    f"STRATA = {list(DEFAULT_STRATA)!r}",
+                    f"MIN_N = {meta.min_n!r}",
+                    f"OFFICIAL_MAX_N = {meta.official_max_n!r}",
+                    f"OFFICIAL_CONSTRAINTS = {oc!r}",
+                    "",
+                    f"_PRESET_SPEC = get_problem({meta.slug!r}, include_cases=False)",
+                    "SIZES = list(_PRESET_SPEC.default_sizes)",
+                    "",
+                    "",
+                    "def generate(n: int, rng: random.Random, stratum: str = 'random') -> tuple[Any, ...]:",
+                    "    return _PRESET_SPEC.generate(n, rng, stratum)",
+                    "",
+                ]
+            )
+            solution_content = _render_solution_stub(
+                meta.method,
+                meta.param_names,
+                norm_types,
+                meta.return_type,
+                meta.prelude,
+            )
+            meta_header = (meta.id, meta.title, meta.slug)
+        else:
+            try:
+                spec = get_problem(
+                    meta.slug if meta is not None else args.problem,
+                    offline=bool(args.offline),
+                    include_cases=False,
+                )
+            except ProblemNotFoundError as exc:
+                _err(
+                    str(exc),
+                    hint="Run 'leetbench problems list' to inspect available presets.",
+                )
+                return 2
+            except ConfigValidationError as exc:
+                _err(
+                    str(exc),
+                    hint="Verify the preset plugin, dataset cache, or problem reference.",
+                )
+                return 3
+            if not args.force and config_path.exists() and solution_path.exists():
+                _err(
+                    f"Refusing to overwrite existing files: {config_path}, {solution_path}",
+                    hint="Re-run with --force to overwrite, or target a different directory / --solution-name.",
+                )
+                return 2
+            config_content = spec.to_benchmark_config().to_config_py(
+                standalone=bool(args.standalone),
+                _spec=spec,
+            )
+            solution_content = _render_solution_stub(
+                spec.method,
+                spec.param_names,
+                spec.param_types,
+                spec.return_type,
+                spec.prelude,
+            )
+            meta_header = (spec.id, spec.title, spec.slug)
     elif args.template is not None:
         from leetbench.templates import (
             TemplateNotFoundError,
@@ -911,8 +1145,9 @@ def _handle_init(args: argparse.Namespace) -> int:
         status_lines.append(f"  Skipped (already exists): {solution_path}")
 
     use_color = resolve_color(no_color=args.no_color, stream=sys.stdout)
-    if spec is not None:
-        header = f"Scaffolded LeetBench workspace for #{spec.id} {spec.title} ({spec.slug}):"
+    if meta_header is not None:
+        pid, ptitle, pslug = meta_header
+        header = f"Scaffolded LeetBench workspace for #{pid} {ptitle} ({pslug}):"
     elif tpl_label is not None:
         header = f"Scaffolded LeetBench workspace for template '{tpl_label}':"
     else:
@@ -980,7 +1215,7 @@ def _handle_problems_list(args: argparse.Namespace) -> int:
 
     use_color = resolve_color(no_color=args.no_color, stream=sys.stdout)
     if not display_metas:
-        sys.stdout.write("No curated presets matched the specified filters.\n")
+        sys.stdout.write("No presets matched the specified filters.\n")
         return 0
 
     headers = ["ID", "Slug", "Difficulty", "Tier", "Kind", "Method", "Lists"]
@@ -1204,19 +1439,29 @@ def _handle_problems_sync(args: argparse.Namespace) -> int:
     )
 
     splits = VALID_SPLITS if args.split == "all" else (args.split,)
-    progress = _make_progress_printer(no_color=args.no_color)
+    progress = _make_progress_printer(
+        no_color=args.no_color,
+        verbose=bool(args.verbose),
+    )
+    succeeded = False
     try:
         counts = sync_dataset_cache(
             splits=splits,
             force=bool(args.force),
             progress=progress,
         )
+        succeeded = True
+        progress.finish(ok=True)
     except ConfigValidationError as exc:
+        progress.finish(ok=False)
         _err(
             str(exc),
             hint="Check network access or set LEETBENCH_DATASET_DIR to a local directory containing JSONL splits.",
         )
         return 3
+    finally:
+        if not succeeded:
+            progress.finish(ok=False)
 
     use_color = resolve_color(no_color=args.no_color, stream=sys.stdout)
     header = f"Synced {DATASET_REPO} ({DATASET_LICENSE}):"
@@ -1335,7 +1580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from leetbench.templates import TemplateNotFoundError
 
     try:
-        strata, sizes, config_target, preset_spec = _validate_common_args(args)
+        strata, sizes, config_target, default_method = _validate_common_args(args)
     except ProblemNotFoundError as exc:
         _err(
             str(exc),
@@ -1352,7 +1597,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         msg = str(exc)
         if "Could not find config.py" in msg:
             hint = (
-                "Pass --config PATH, -p/--problem REF, or run 'leetbench init' "
+                "Pass --config PATH, -p/--problem REF, --template NAME, or run 'leetbench init' "
                 "to scaffold a config.py and sample solution."
             )
         else:
@@ -1360,10 +1605,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         _err(msg, hint=hint)
         return 2
     except ConfigValidationError as exc:
-        _err(
-            str(exc),
-            hint="Pass --config PATH explicitly to select which config.py to use.",
-        )
+        msg = str(exc)
+        if "Multiple config.py" in msg:
+            hint = "Pass --config PATH explicitly to select which config.py to use."
+        else:
+            hint = "Verify the problem reference, dataset cache, or config options (or use --template <name>)."
+        _err(msg, hint=hint)
         return 3
     except ValueError as exc:
         _err(
@@ -1372,16 +1619,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    progress = _make_progress_printer(no_color=args.no_color)
+    progress = _make_progress_printer(
+        no_color=args.no_color,
+        verbose=bool(args.verbose),
+    )
     report_color = resolve_color(no_color=args.no_color, stream=sys.stdout)
+    succeeded = False
+
+    def _fail(message: str, *, hint: str | None = None) -> None:
+        progress.finish(ok=False)
+        _err(message, hint=hint)
 
     try:
         if args.command == "run":
-            eff_method = (
-                args.method
-                if args.method is not None
-                else (preset_spec.method if preset_spec is not None else None)
-            )
+            eff_method = args.method if args.method is not None else default_method
             result = run_benchmark(
                 args.solution,
                 config_target,
@@ -1398,6 +1649,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 offline=bool(args.offline),
                 progress=progress,
             )
+            succeeded = True
+            progress.finish(ok=True)
             _emit_output(
                 result,
                 text_report=(
@@ -1411,11 +1664,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "compare":
-            eff_method = (
-                args.method
-                if args.method is not None
-                else (preset_spec.method if preset_spec is not None else None)
-            )
+            eff_method = args.method if args.method is not None else default_method
             result_cmp = compare_solutions(
                 args.solution_a,
                 args.solution_b,
@@ -1435,6 +1684,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 offline=bool(args.offline),
                 progress=progress,
             )
+            succeeded = True
+            progress.finish(ok=True)
             _emit_output(
                 result_cmp,
                 text_report=(
@@ -1447,20 +1698,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-        _err(
+        _fail(
             f"Unknown command: {args.command}",
-            hint="Run 'leetbench --help' to list available subcommands (init, problems, run, compare).",
+            hint="Run 'leetbench --help' to list available subcommands (init, problems, templates, run, compare).",
         )
         return 2
 
     except ProblemNotFoundError as exc:
-        _err(
+        _fail(
             str(exc),
-            hint="Run 'leetbench problems list' to inspect available curated presets.",
+            hint="Run 'leetbench problems list' to inspect available presets.",
         )
         return 2
     except ConfigValidationError as exc:
-        _err(
+        _fail(
             str(exc),
             hint=(
                 "Ensure config.py defines generate(n, rng[, stratum]) returning a tuple of "
@@ -1469,7 +1720,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 3
     except SolutionDiscoveryError as exc:
-        _err(
+        _fail(
             str(exc),
             hint=(
                 "Ensure the solution file defines 'class Solution:' with a public method, "
@@ -1478,16 +1729,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 4
     except DifferentialMismatchError as exc:
-        _err(
-            str(exc),
-            hint=(
+        if args.command == "run":
+            hint = (
+                "The solution output did not satisfy validation or static dataset cases "
+                "(pass --unordered if any list order is accepted)."
+            )
+        else:
+            hint = (
                 "Both solutions must produce equivalent outputs on all generated cases "
                 "(define config.validate / config.compare_outputs if multiple outputs are valid)."
-            ),
-        )
+            )
+        _fail(str(exc), hint=hint)
         return 5
     except BenchmarkTimeoutError as exc:
-        _err(
+        _fail(
             str(exc),
             hint=(
                 "Increase --timeout SEC, reduce SIZES in config.py, or optimize the "
@@ -1496,7 +1751,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 6
     except BenchmarkRuntimeError as exc:
-        _err(
+        _fail(
             str(exc),
             hint=(
                 "Inspect the traceback above; verify the Solution method and config.py "
@@ -1505,14 +1760,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 7
     except OSError as exc:
-        _err(
+        _fail(
             f"I/O error: {exc}",
             hint="Check file paths and permissions (for example, --json-out destination).",
         )
         return 2
     except Exception as exc:
-        _err(f"Internal error ({type(exc).__name__}): {exc}")
+        _fail(f"Internal error ({type(exc).__name__}): {exc}")
         return 1
+    finally:
+        if not succeeded:
+            progress.finish(ok=False)
 
 
 if __name__ == "__main__":

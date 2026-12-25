@@ -24,6 +24,7 @@ from leetbench.generators import (
     validate_stratum,
 )
 from leetbench.models import ConfigValidationError
+from leetbench.problems.spec import _is_ordered_inner_list
 from leetbench.structures import (
     ListNode,
     TreeNode,
@@ -35,7 +36,10 @@ from leetbench.structures import (
     tree_to_list,
     values_equal,
 )
-from leetbench.validators import compare_unordered_elements
+from leetbench.validators import (
+    compare_unordered_elements,
+    compare_unordered_lists_of_lists,
+)
 
 SUPPORTED_PARAM_TYPES: Final[frozenset[str]] = frozenset(
     {
@@ -137,14 +141,20 @@ def _ast_eval_literal(node: ast.AST) -> Any:
         return tuple(_ast_eval_literal(elt) for elt in node.elts)
 
     if isinstance(node, ast.Set):
-        return {_ast_eval_literal(elt) for elt in node.elts}
+        try:
+            return {_ast_eval_literal(elt) for elt in node.elts}
+        except TypeError as exc:
+            raise _SkipAssertion() from exc
 
     if isinstance(node, ast.Dict):
         out_dict: dict[Any, Any] = {}
         for k_node, v_node in zip(node.keys, node.values):
             if k_node is None:
                 raise _SkipAssertion()
-            out_dict[_ast_eval_literal(k_node)] = _ast_eval_literal(v_node)
+            try:
+                out_dict[_ast_eval_literal(k_node)] = _ast_eval_literal(v_node)
+            except TypeError as exc:
+                raise _SkipAssertion() from exc
         return out_dict
 
     if isinstance(node, ast.Name):
@@ -210,7 +220,10 @@ def _ast_eval_literal(node: ast.AST) -> Any:
             if len(node.args) == 1:
                 arg = _ast_eval_literal(node.args[0])
                 if isinstance(arg, (list, tuple, set)):
-                    return set(arg)
+                    try:
+                        return set(arg)
+                    except TypeError as exc:
+                        raise _SkipAssertion() from exc
             raise _SkipAssertion()
 
         if fn_name == "tuple":
@@ -263,12 +276,20 @@ def _extract_candidate_args(
         kw_map[kw.arg] = _ast_eval_literal(kw.value)
 
     if param_names:
+        if any(k not in param_names for k in kw_map):
+            raise _SkipAssertion()
         if set(param_names).issubset(kw_map.keys()):
             return [kw_map[name] for name in param_names]
-        # Allow partial defaults or fallback order if all provided kwargs match known params
-        if all(k in param_names for k in kw_map):
-            return [kw_map[name] for name in param_names if name in kw_map]
-    return list(kw_map.values())
+        # Only accept omitted trailing defaulted params (strict contiguous prefix).
+        provided_indices = [
+            idx for idx, name in enumerate(param_names) if name in kw_map
+        ]
+        if provided_indices == list(range(len(kw_map))):
+            return [kw_map[name] for name in param_names[: len(kw_map)]]
+        raise _SkipAssertion()
+    if kw_map:
+        raise _SkipAssertion()
+    return []
 
 
 def parse_test_cases(
@@ -367,13 +388,9 @@ def is_in_place_none_return(
     return_type: str,
     cases: Sequence[Mapping[str, Any]],
 ) -> bool:
-    """Return True if the problem is an in-place '-> None' function whose static tests only check None."""
-    norm_ret = normalize_type_annotation(return_type)
-    if norm_ret == "None":
-        return True
-    if cases and all(case.get("expected") is None for case in cases):
-        return True
-    return False
+    """Return True if the problem is an in-place '-> None' function."""
+    _ = cases
+    return normalize_type_annotation(return_type) == "None"
 
 
 def _infer_alphabet(strings: Sequence[str]) -> str:
@@ -461,8 +478,9 @@ def infer_schema_from_cases(
             spec["min_elem"] = min(flat) if flat else 0
             spec["max_elem"] = max(flat) if flat else 1000
             spec["min_len"] = min((len(lst) for lst in lists), default=1)
-            spec["all_sorted"] = bool(lists) and all(
-                lst == sorted(lst) for lst in lists if len(lst) >= 2
+            multi_elem_lists = [lst for lst in lists if len(lst) >= 2]
+            spec["all_sorted"] = bool(multi_elem_lists) and all(
+                lst == sorted(lst) for lst in multi_elem_lists
             )
         elif ptype == "List[float]":
             lists = [v for v in vals if isinstance(v, list)]
@@ -504,7 +522,9 @@ def infer_schema_from_cases(
                 and bool(non_empty_rows)
                 and all(
                     isinstance(r[0], int)
+                    and not isinstance(r[0], bool)
                     and isinstance(r[1], int)
+                    and not isinstance(r[1], bool)
                     and r[0] <= r[1]
                     for r in non_empty_rows
                 )
@@ -584,7 +604,9 @@ def infer_schema_from_cases(
                     isinstance(row, list)
                     and len(row) >= 2
                     and isinstance(row[0], int)
+                    and not isinstance(row[0], bool)
                     and isinstance(row[1], int)
+                    and not isinstance(row[1], bool)
                     and 0 <= row[0] < n_val
                     and 0 <= row[1] < n_val
                     for row in mat_val
@@ -599,7 +621,9 @@ def infer_schema_from_cases(
                         isinstance(row, list)
                         and len(row) >= 2
                         and isinstance(row[0], int)
+                        and not isinstance(row[0], bool)
                         and isinstance(row[1], int)
+                        and not isinstance(row[1], bool)
                         and 1 <= row[0] <= n_val
                         and 1 <= row[1] <= n_val
                         for row in mat_val
@@ -677,7 +701,9 @@ def infer_schema_from_cases(
         for s in specs
     )
     has_linked_list = any(s["type"] == "Optional[ListNode]" for s in specs)
-    if has_tree_or_grid:
+    if _looks_exponential_problem(slug, specs, cases):
+        default_sizes = [2, 4, 6, 8]
+    elif has_tree_or_grid:
         default_sizes = [16, 32, 64, 128]
     elif has_linked_list:
         default_sizes = [25, 50, 100, 200]
@@ -691,6 +717,78 @@ def infer_schema_from_cases(
         "min_n": 1,
         "default_sizes": default_sizes,
     }
+
+
+_EXP_SLUG_KEYWORDS: Final[tuple[str, ...]] = (
+    "subset",
+    "permut",
+    "powerset",
+    "letter-case",
+    "letter-combinations",
+    "generate-parenthes",
+    "combination-sum",
+    "combinations",
+    "n-queens",
+    "palindrome-partition",
+    "word-break-ii",
+    "restore-ip",
+    "partition-to-k",
+)
+
+
+def _float_literal(val: float) -> str:
+    if math.isinf(val):
+        return "float('inf')" if val > 0 else "float('-inf')"
+    if math.isnan(val):
+        return "float('nan')"
+    return repr(val)
+
+
+def _looks_exponential_problem(
+    slug: str | None,
+    specs: Sequence[Mapping[str, Any]],
+    cases: Sequence[Mapping[str, Any]],
+) -> bool:
+    if slug:
+        low_slug = slug.lower()
+        if any(tok in low_slug for tok in _EXP_SLUG_KEYWORDS):
+            return True
+    sized_idxs = [
+        idx
+        for idx, sp in enumerate(specs)
+        if sp["type"] in ("str", "List[int]", "List[float]", "List[str]")
+    ]
+    if not sized_idxs:
+        return False
+    primary_idx = sized_idxs[0]
+    hits = 0
+    for case in cases:
+        args = case.get("args")
+        expected = case.get("expected")
+        if (
+            isinstance(args, Sequence)
+            and len(args) > primary_idx
+            and isinstance(args[primary_idx], (list, str))
+            and isinstance(expected, list)
+        ):
+            in_len = len(args[primary_idx])
+            if 5 <= in_len <= 12 and len(expected) >= (1 << in_len):
+                hits += 1
+    return hits >= 1
+
+
+def _format_expected_repr(raw_expected: Any, *, max_len: int = 160) -> str:
+    if isinstance(raw_expected, dict) and raw_expected.get("__type__") == "list_node":
+        raw_vals = raw_expected.get("values") or []
+        inner = safe_repr(list(raw_vals), max_len=max(16, max_len - 12))
+        text = f"ListNode({inner})"
+        return text if len(text) <= max_len else text[: max_len - 3] + "..."
+    if isinstance(raw_expected, dict) and raw_expected.get("__type__") == "tree_node":
+        raw_vals = raw_expected.get("values") or []
+        inner = safe_repr(list(raw_vals), max_len=max(16, max_len - 12))
+        text = f"TreeNode({inner})"
+        return text if len(text) <= max_len else text[: max_len - 3] + "..."
+    return safe_repr(raw_expected, max_len=max_len)
 
 
 def _gen_edge_pairs(
@@ -922,9 +1020,11 @@ class DatasetGenerator:
         specs = self.schema["param_specs"]
         gen_imports: set[str] = {"validate_stratum"}
         body: list[str] = [
-            f"def generate(n: int, rng: random.Random, stratum: str = {self.default_stratum!r}) -> tuple[Any, ...]:",
+            "def generate(n: int, rng: random.Random, stratum: str | None = None) -> tuple[Any, ...]:",
             "    if isinstance(n, bool) or not isinstance(n, int) or n < 1:",
             "        raise ValueError(f'n must be an integer >= 1, got {n!r}')",
+            "    if stratum is None:",
+            f"        stratum = {self.default_stratum!r}",
             "    validate_stratum(stratum)",
         ]
 
@@ -970,11 +1070,11 @@ class DatasetGenerator:
                 lo = float(sp.get("min_val", -100.0))
                 hi = max(lo, float(sp.get("max_val", 100.0)))
                 body.append(f"    if stratum == 'degenerate':")
-                body.append(f"        {var} = round({lo!r}, 4)")
+                body.append(f"        {var} = round({_float_literal(lo)}, 4)")
                 body.append(f"    elif stratum == 'adversarial':")
-                body.append(f"        {var} = round({hi!r}, 4)")
+                body.append(f"        {var} = round({_float_literal(hi)}, 4)")
                 body.append(f"    else:")
-                body.append(f"        {var} = round(rng.uniform({lo!r}, {hi!r}), 4)")
+                body.append(f"        {var} = round(rng.uniform({_float_literal(lo)}, {_float_literal(hi)}), 4)")
             elif ptype == "bool":
                 body.append(f"    if stratum == 'degenerate':")
                 body.append(f"        {var} = False")
@@ -999,7 +1099,7 @@ class DatasetGenerator:
                 span = hi - lo
                 scale = span / 1000.0 if span > 0 else 1.0
                 gen_imports.add("gen_list")
-                body.append(f"    {var} = [round({lo!r} + x * {scale!r}, 4) for x in gen_list(n, rng, stratum, low=0, high=1000)]")
+                body.append(f"    {var} = [round({_float_literal(lo)} + x * {_float_literal(scale)}, 4) for x in gen_list(n, rng, stratum, low=0, high=1000)]")
             elif ptype == "List[str]":
                 alpha = str(sp.get("alphabet") or "abcdefghijklmnopqrstuvwxyz")
                 wlen = int(sp.get("word_len", 5))
@@ -1128,8 +1228,14 @@ def _compare_case_output(
     compare_kind: str,
     return_type: str,
     unordered: bool,
+    input_type: str | None = None,
+    slug: str | None = None,
 ) -> tuple[bool, str | None]:
     norm_ret = normalize_type_annotation(return_type)
+    ret_compact = norm_ret.lower().replace(" ", "")
+    allow_inner_unordered = ret_compact.startswith("list[list[") and not _is_ordered_inner_list(
+        norm_ret, input_type=input_type, slug=slug
+    )
 
     if compare_kind == "list_node" or norm_ret == "Optional[ListNode]":
         if actual is not None and not isinstance(actual, ListNode):
@@ -1157,7 +1263,9 @@ def _compare_case_output(
 
     expected = materialize_value(raw_expected, norm_ret)
     if unordered and isinstance(actual, list) and isinstance(expected, list):
-        if compare_unordered_elements((), actual, expected):
+        if compare_unordered_elements((), actual, expected) or (
+            allow_inner_unordered and compare_unordered_lists_of_lists((), actual, expected)
+        ):
             return True, None
         return False, "Output does not match expected output (even unordered)"
 
@@ -1168,7 +1276,13 @@ def _compare_case_output(
         not unordered
         and isinstance(actual, list)
         and isinstance(expected, list)
-        and compare_unordered_elements((), actual, expected)
+        and (
+            compare_unordered_elements((), actual, expected)
+            or (
+                allow_inner_unordered
+                and compare_unordered_lists_of_lists((), actual, expected)
+            )
+        )
     ):
         return (
             False,
@@ -1186,6 +1300,8 @@ def validate_dataset_cases(
     param_types: Sequence[str],
     return_type: str,
     unordered: bool = False,
+    input_type: str | None = None,
+    slug: str | None = None,
 ) -> tuple[bool | None, int, dict[str, Any] | None]:
     """Validate a solution callable against static dataset test cases.
 
@@ -1225,6 +1341,8 @@ def validate_dataset_cases(
             compare_kind=str(case.get("compare_kind") or "eq"),
             return_type=return_type,
             unordered=unordered,
+            input_type=input_type,
+            slug=slug,
         )
         if not ok:
             return (
@@ -1233,7 +1351,9 @@ def validate_dataset_cases(
                 {
                     "case_index": idx,
                     "inputs_repr": orig_repr,
-                    "expected_repr": safe_repr(case.get("expected"), max_len=160),
+                    "expected_repr": _format_expected_repr(
+                        case.get("expected"), max_len=160
+                    ),
                     "actual_repr": safe_repr(actual, max_len=160),
                     "reason": reason or "Dataset assertion failed",
                 },

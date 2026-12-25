@@ -138,7 +138,7 @@ def test_cli_problems_list_filters_and_json() -> None:
 
     proc_empty = _run_cli(["problems", "list", "--tag", "no-such-tag-xyz"])
     assert proc_empty.returncode == 0
-    assert "No curated presets matched" in proc_empty.stdout
+    assert "No presets matched" in proc_empty.stdout
 
 
 @pytest.mark.parametrize(

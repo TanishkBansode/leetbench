@@ -981,10 +981,12 @@ def test_format_compare_compact_a_wins_and_omits_verbose_details() -> None:
     assert "Performance by input type" in out
     assert "mixed" in out and "1.12–1.23x faster" in out and "A wins 6/6" in out
     assert "all_letters" in out and "1.16–1.24x faster" in out and "A wins 6/6" in out
-    assert "all_digits" in out and "1.04–1.08x (trend: A)" in out and "Inconclusive" in out
+    assert "all_digits" in out and "1.04–1.08x (no stat. edge; raw A)" in out and "Inconclusive" in out
     assert "SCALING" in out
     assert "O(N) · 96% support" in out
-    assert "Memory" in out and "Similar" in out
+    assert "MEMORY" in out and "Similar" in out
+    assert "STATIC HINTS" in out
+    assert "tracemalloc" in out and "not a proof" in out
     assert "Run without --compact for the full report." in out
     # Must omit verbose diagnostics/stats
     for forbidden in (
@@ -1062,7 +1064,7 @@ def test_format_compare_compact_b_wins_inconclusive_mixed_and_memory() -> None:
     )
     out_inc = format_compare_compact(res_inc, color=False)
     assert "WINNER" in out_inc and "Inconclusive" in out_inc
-    assert "1.02x (trend: A)" in out_inc
+    assert "1.02x (no stat. edge; raw A)" in out_inc
     assert "A uses less" in out_inc
     assert "Not available" in out_inc
 
@@ -1122,7 +1124,7 @@ def test_format_compare_compact_correctness_failure_and_missing_data() -> None:
     assert "Withheld (correctness failed)" in plain_fail
     assert "3.50x" not in plain_fail
     assert "A wins" not in plain_fail
-    assert "Memory        Withheld" in plain_fail
+    assert "MEMORY        Withheld" in plain_fail
     assert "\x1b[" in out_fail
 
     # Missing memory, scaling, noise floor, and empty comparisons
@@ -1138,7 +1140,7 @@ def test_format_compare_compact_correctness_failure_and_missing_data() -> None:
     )
     out_empty = format_compare_compact(res_empty, color=False)
     assert "NOISE FLOOR   n/a" in out_empty
-    assert "Memory        Not available" in out_empty
+    assert "MEMORY        Not available" in out_empty
     assert "Not available" in out_empty
 
     # Unmeasured memory entries
@@ -1164,7 +1166,7 @@ def test_format_compare_compact_correctness_failure_and_missing_data() -> None:
         sizes=[10],
     )
     out_unm = format_compare_compact(res_unm, color=False)
-    assert "Memory        Not available" in out_unm
+    assert "MEMORY        Not available" in out_unm
     assert "~1.00x (no clear edge)" in out_unm
 
 
@@ -1267,7 +1269,7 @@ def validate(inputs, output):
         assert "NOISE FLOOR" in proc_cmp.stdout
         assert "Performance by input type" in proc_cmp.stdout
         assert "SCALING" in proc_cmp.stdout
-        assert "Memory" in proc_cmp.stdout
+        assert "MEMORY" in proc_cmp.stdout
         assert "Run without --compact for the full report." in proc_cmp.stdout
         assert "1. Overview" not in proc_cmp.stdout
         assert "4. Code diagnostics" not in proc_cmp.stdout
@@ -1297,3 +1299,308 @@ def validate(inputs, output):
     payload = json.loads(proc_json.stdout)
     assert payload["report_type"] == "compare"
     assert payload["differential"]["passed"] is True
+
+
+def test_progress_printer_compact_tty_nontty_and_verbose(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from leetbench.cli import _ProgressPrinter
+
+    class _FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    # 1. Interactive TTY: overwrites single line with \r\x1b[2K and collapses on finish()
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    tty_buf = _FakeTTY()
+    p_tty = _ProgressPrinter(no_color=False, verbose=False, stream=tty_buf)
+    p_tty("Differential check (size=2, stratum=random)...")
+    p_tty("Differential check (size=4, stratum=random)...")
+    p_tty("Measuring A/B pair (size=4, stratum=random)...")
+    p_tty.finish(ok=True)
+    tty_out = tty_buf.getvalue()
+    assert "\r\x1b[2K" in tty_out
+    assert "Done in " in tty_out and "pass -v" in tty_out
+    assert tty_out.count("\n") == 1
+
+    # 1b. TERM=dumb falls back cleanly without ANSI escapes
+    monkeypatch.setenv("TERM", "dumb")
+    dumb_buf = _FakeTTY()
+    p_dumb = _ProgressPrinter(no_color=False, verbose=False, stream=dumb_buf)
+    p_dumb("Differential check (size=2, stratum=random)...")
+    p_dumb.finish(ok=True)
+    assert not _ANSI_RE.search(dumb_buf.getvalue())
+    assert "\r" not in dumb_buf.getvalue()
+
+    # 2. Non-TTY: deduplicates repeated per-size/stratum steps into phase summaries
+    nontty_buf = io.StringIO()
+    p_nontty = _ProgressPrinter(no_color=True, verbose=False, stream=nontty_buf)
+    for sz in (2, 4, 8, 12):
+        p_nontty(f"Differential check (size={sz}, stratum=random)...")
+    for sz in (2, 4, 8, 12):
+        p_nontty(f"Measuring A/B pair (size={sz}, stratum=random)...")
+        p_nontty(f"Counted Python opcodes (size={sz}, stratum=random)")
+    p_nontty.finish(ok=True)
+    nontty_lines = [ln for ln in nontty_buf.getvalue().splitlines() if ln.strip()]
+    # Collapsed to 4 unique phase lines (differential, measuring, opcodes, done), no ANSI escapes
+    assert len(nontty_lines) == 4
+    assert not _ANSI_RE.search(nontty_buf.getvalue())
+    assert any("pass -v" in ln for ln in nontty_lines)
+
+    # 3. Verbose mode: emits every single line verbatim
+    verb_buf = io.StringIO()
+    p_verb = _ProgressPrinter(no_color=True, verbose=True, stream=verb_buf)
+    p_verb("Differential check (size=2, stratum=random)...")
+    p_verb("Differential check (size=4, stratum=random)...")
+    p_verb.finish(ok=True)
+    verb_lines = [ln for ln in verb_buf.getvalue().splitlines() if ln.strip()]
+    assert verb_lines == [
+        "[leetbench] Differential check (size=2, stratum=random)...",
+        "[leetbench] Differential check (size=4, stratum=random)...",
+    ]
+
+    # 4. End-to-end CLI: default hides per-size lines, -v/--verbose restores them
+    sol_a = _write_py(
+        tmp_path,
+        "a.py",
+        "class Solution:\n    def solve(self, nums: list[int]) -> int:\n        return sum(nums)\n",
+    )
+    sol_b = _write_py(
+        tmp_path,
+        "b.py",
+        "class Solution:\n    def solve(self, nums: list[int]) -> int:\n        t = 0\n        for x in nums:\n            t += x\n        return t\n",
+    )
+    cfg = _write_py(
+        tmp_path,
+        "config.py",
+        """
+from leetbench.generators import gen_list
+SIZES = [20, 40, 80, 160]
+STRATA = ["random", "sorted"]
+def generate(n, rng, stratum):
+    return (gen_list(n, rng, stratum),)
+""",
+    )
+    proc_quiet = _run_cli(
+        ["compare", str(sol_a), str(sol_b), "--config", str(cfg), "--samples", "5", "--warmup", "1", "--no-profile", "-c", "--no-color"]
+    )
+    assert proc_quiet.returncode == 0, proc_quiet.stderr
+    assert "size=" not in proc_quiet.stderr
+    assert "pass -v" in proc_quiet.stderr
+
+    proc_verbose = _run_cli(
+        ["compare", str(sol_a), str(sol_b), "--config", str(cfg), "--samples", "5", "--warmup", "1", "--no-profile", "-c", "-v", "--no-color"]
+    )
+    assert proc_verbose.returncode == 0, proc_verbose.stderr
+    assert "Differential check (size=20, stratum=random)" in proc_verbose.stderr
+    assert "Measuring A/B pair (size=160, stratum=sorted)" in proc_verbose.stderr
+    assert proc_verbose.stderr.count("\n") > proc_quiet.stderr.count("\n")
+
+
+def test_progress_printer_no_color_tty_term_width_and_phase_collapse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from leetbench.cli import _ProgressPrinter, _terminal_width
+
+    class _FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    # no_color=True on non-dumb TTY must never emit ANSI escapes (including \x1b[2K)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    buf = _FakeTTY()
+    p = _ProgressPrinter(no_color=True, verbose=False, stream=buf)
+    p("Differential check (size=100, stratum=random_very_long_name)...")
+    p("Measuring A/B pair (size=1, stratum=r)...")
+    p.finish(ok=False)
+    out_fail = buf.getvalue()
+    assert not _ANSI_RE.search(out_fail)
+    assert "\r" in out_fail
+
+    buf_ok = _FakeTTY()
+    p_ok = _ProgressPrinter(no_color=True, verbose=False, stream=buf_ok)
+    p_ok("Differential check (size=10, stratum=random)...")
+    p_ok.finish(ok=True)
+    assert not _ANSI_RE.search(buf_ok.getvalue())
+    assert "Done in " in buf_ok.getvalue()
+
+    # _terminal_width must inspect the stream's own fd rather than stdout
+    class _FdStream(io.StringIO):
+        def fileno(self) -> int:
+            return 99
+
+    captured_fds: list[int] = []
+
+    def _fake_get_terminal_size(fd: int) -> os.terminal_size:
+        captured_fds.append(fd)
+        return os.terminal_size((42, 24))
+
+    monkeypatch.setattr(os, "get_terminal_size", _fake_get_terminal_size)
+    assert _terminal_width(_FdStream()) == 42
+    assert captured_fds == [99]
+
+    # Non-TTY collapses adaptive ladder stops into a single phase summary
+    nontty = io.StringIO()
+    p_nt = _ProgressPrinter(no_color=True, verbose=False, stream=nontty)
+    p_nt("Stopping adaptive ladder after size=160 (stratum=random) within budget")
+    p_nt("Stopping adaptive ladder after size=160 (stratum=sorted) within budget")
+    p_nt.finish(ok=True)
+    nt_lines = [ln for ln in nontty.getvalue().splitlines() if ln.strip()]
+    assert len(nt_lines) == 2
+    assert "Stopping adaptive ladder within budget..." in nt_lines[0]
+
+
+def test_cli_template_default_method_error_hints_sync_and_reporting_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from leetbench import cli as cli_mod
+    from leetbench.models import ConfigValidationError, DifferentialMismatchError
+
+    # 1. --template defaults --method to tpl_meta.method even with multiple public methods
+    sol = _write_py(
+        tmp_path,
+        "multi.py",
+        """
+class Solution:
+    def helper(self, nums: list[int]) -> int:
+        return 0
+    def solve(self, nums: list[int]) -> int:
+        return sum(nums)
+""",
+    )
+    proc_tpl = _run_cli(
+        ["run", str(sol), "--template", "array", "--sizes", "8,16", "--strata", "random", "--samples", "2", "--warmup", "0", "--no-profile", "--json"]
+    )
+    assert proc_tpl.returncode == 0, proc_tpl.stderr
+    assert json.loads(proc_tpl.stdout)["solution"]["method_name"] == "solve"
+
+    # 2. ConfigValidationError hint tailored (non-ambiguity does not claim --config ambiguity)
+    proc_bad_tier = _run_cli(
+        ["run", str(sol), "--template", "array", "--sizes", "1,2", "--samples", "0"]
+    )
+    assert proc_bad_tier.returncode == 2
+    bad_cfg = _write_py(tmp_path, "bad_cfg.py", "SIZES = []\ndef generate(n, rng): return (n,)\n")
+    proc_bad_cfg2 = _run_cli(["run", str(sol), "--method", "solve", "--config", str(bad_cfg)])
+    assert proc_bad_cfg2.returncode == 3
+    assert "Pass --config PATH explicitly" not in proc_bad_cfg2.stderr
+
+    # Directly test _validate_common_args ConfigValidationError non-ambiguity vs ambiguity hint
+    hint_calls: list[tuple[str, str | None]] = []
+    orig_err = cli_mod._err
+    orig_val = cli_mod._validate_common_args
+    monkeypatch.setattr(cli_mod, "_err", lambda msg, hint=None: hint_calls.append((msg, hint)))
+    monkeypatch.setattr(
+        cli_mod,
+        "_validate_common_args",
+        lambda args: (_ for _ in ()).throw(ConfigValidationError("Unsupported parameter type")),
+    )
+    assert cli_mod.main(["run", str(sol), "--template", "array"]) == 3
+    assert hint_calls[-1][1] is not None and "Pass --config PATH explicitly" not in hint_calls[-1][1]
+    monkeypatch.setattr(
+        cli_mod,
+        "_validate_common_args",
+        lambda args: (_ for _ in ()).throw(ConfigValidationError("Multiple config.py files found")),
+    )
+    assert cli_mod.main(["run", str(sol), "--template", "array"]) == 3
+    assert hint_calls[-1][1] is not None and "Pass --config PATH explicitly" in hint_calls[-1][1]
+    monkeypatch.setattr(cli_mod, "_err", orig_err)
+    monkeypatch.setattr(cli_mod, "_validate_common_args", orig_val)
+
+    # 3. _handle_problems_sync finishes progress cleanly & accepts -v
+    events: list[tuple[str, Any]] = []
+
+    class _FakeProgress:
+        def __init__(self, *, no_color: bool, verbose: bool = False) -> None:
+            events.append(("init", (no_color, verbose)))
+
+        def __call__(self, msg: str) -> None:
+            events.append(("msg", msg))
+
+        def finish(self, *, ok: bool = True) -> None:
+            events.append(("finish", ok))
+
+    monkeypatch.setattr(cli_mod, "_ProgressPrinter", _FakeProgress)
+    import leetbench.datasets.cache as cache_mod
+
+    monkeypatch.setattr(cache_mod, "sync_dataset_cache", lambda **kw: {"train": 1, "test": 1})
+    rc = cli_mod.main(["problems", "sync", "-v", "--no-color"])
+    assert rc == 0
+    assert ("init", (True, True)) in events
+    assert ("finish", True) in events
+
+    events.clear()
+
+    def _boom_sync(**kw: Any) -> dict[str, int]:
+        raise ConfigValidationError("sync boom")
+
+    monkeypatch.setattr(cache_mod, "sync_dataset_cache", _boom_sync)
+    rc_err = cli_mod.main(["problems", "sync", "--no-color"])
+    assert rc_err == 3
+    assert ("finish", False) in events
+
+    # 4. main() clears active spinner BEFORE _err prints on failure
+    order: list[str] = []
+
+    class _OrderProgress:
+        def __init__(self, *, no_color: bool, verbose: bool = False) -> None:
+            pass
+
+        def __call__(self, msg: str) -> None:
+            pass
+
+        def finish(self, *, ok: bool = True) -> None:
+            order.append(f"finish:{ok}")
+
+    monkeypatch.setattr(cli_mod, "_ProgressPrinter", _OrderProgress)
+    monkeypatch.setattr(cli_mod, "_err", lambda msg, hint=None: order.append("err"))
+    monkeypatch.setattr(
+        cli_mod,
+        "run_benchmark",
+        lambda *a, **kw: (_ for _ in ()).throw(DifferentialMismatchError("bad")),
+    )
+    rc_run = cli_mod.main(["run", str(sol), "--template", "array"])
+    assert rc_run == 5
+    assert order[0] == "finish:False" and order[1] == "err"
+
+    # 5. compare winner=B keeps A/B=2.00x (per existing contract), dataset Section 1 lists values_equal + static dataset cases, compact Skipped shows reason
+    cfg_ds = ConfigSummary(
+        file_path="<preset:trapping-rain-water>",
+        sizes=[10],
+        strata=["random"],
+        samples=5,
+        warmup=1,
+        seed=42,
+        timeout_s=5.0,
+        has_validate=False,
+        has_compare_outputs=False,
+        input_type="List[int]",
+        tier="dataset",
+        source="newfacade/LeetCodeDataset",
+    )
+    cmp_b = _mk_compare_result(overall_winner="B", overall_speedup=0.5)
+    cmp_b.config = cfg_ds
+    cmp_b.differential.used_validator = False
+    cmp_b.differential.used_custom_comparator = False
+    full_cmp = format_compare_report(cmp_b, color=False)
+    assert "A/B=2.00x" in full_cmp and "A/B=0.50x" not in full_cmp
+    assert "structural equality (values_equal), static dataset cases" in full_cmp
+
+    run_skip = RunResult(
+        solution=_mk_sol_info("sol.py", "solve"),
+        config=cfg_ds,
+        validation_passed=None,
+        cases_validated=0,
+        measurements=[],
+        scaling=[],
+        diagnostics=[],
+        diagnostics_note=DIAGNOSTICS_NOTE,
+        profile=ProfileResult(False, None, None, 0.0, []),
+        conclusions=["Validation skipped for in-place '-> None' dataset problem"],
+    )
+    out_skip = format_run_compact(run_skip, color=False)
+    assert "Skipped (in-place '-> None' or no static cases)" in out_skip
+    assert "STATIC HINTS" in out_skip
+    assert "tracemalloc" in out_skip and "not a proof" in out_skip

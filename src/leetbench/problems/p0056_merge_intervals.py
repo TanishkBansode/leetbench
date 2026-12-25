@@ -34,7 +34,7 @@ PROBLEM_SPEC = ProblemSpec(
     param_types=("List[List[int]]",),
     return_type="List[List[int]]",
     prelude=(),
-    input_type="intervals_list",
+    input_type="interval_list",
     n_meaning="number of intervals",
     official_constraints={
         "min_n": 1,

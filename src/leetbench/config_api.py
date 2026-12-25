@@ -583,13 +583,18 @@ class BenchmarkConfig:
             **extra,
         )
 
-    def to_config_py(self, *, standalone: bool = False) -> str:
+    def to_config_py(
+        self,
+        *,
+        standalone: bool = False,
+        _spec: Any = None,
+    ) -> str:
         """Render a deterministic, worker-executable config.py source string."""
         if not self.strata:
             raise ConfigValidationError("BenchmarkConfig must define at least one stratum")
 
-        spec = None
-        if self.problem_slug is not None:
+        spec = _spec
+        if spec is None and self.problem_slug is not None:
             from leetbench.problems import get_problem
 
             spec = get_problem(
@@ -605,6 +610,11 @@ class BenchmarkConfig:
         needs_file_loader = False
         needs_strata_generators = False
         binding_lines: list[str] = []
+        inlined_blocks: list[str] = []
+        inlined_names: set[str] = set()
+        tpl_gen_imports: set[str] = set()
+        tpl_struct_imports: set[str] = set()
+        needs_alnum = False
 
         def _add_import(stmt: str) -> None:
             clean = stmt.strip()
@@ -612,11 +622,43 @@ class BenchmarkConfig:
                 imports_seen.add(clean)
                 import_lines.append(clean)
 
+        def _inline_template_helper(alias: str, fn: Callable[..., Any]) -> bool:
+            nonlocal needs_alnum
+            if getattr(fn, "__module__", None) != "leetbench.templates":
+                return False
+            try:
+                raw_src = textwrap.dedent(inspect.getsource(fn)).rstrip()
+            except OSError:
+                return False
+            import ast as _ast
+
+            try:
+                tree = _ast.parse(raw_src)
+            except SyntaxError:
+                return False
+            src_name = getattr(fn, "__name__", "")
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Name):
+                    ident = node.id
+                    if ident == "_ALNUM":
+                        needs_alnum = True
+                    elif ident.startswith("gen_"):
+                        tpl_gen_imports.add(ident)
+                    elif ident in ("ListNode", "TreeNode", "GraphNode"):
+                        tpl_struct_imports.add(ident)
+            if src_name not in inlined_names:
+                inlined_names.add(src_name)
+                inlined_blocks.append(raw_src)
+            binding_lines.append(f"{alias} = {src_name}")
+            return True
+
         _add_import("import random")
         _add_import("from typing import Any")
 
         def _emit_callable_binding(alias: str, fn: Callable[..., Any]) -> None:
             nonlocal needs_file_loader
+            if standalone and _inline_template_helper(alias, fn):
+                return
             desc = _describe_callable_target(fn)
             if desc[0] == "import":
                 _, mod_name, qualname = desc
@@ -661,6 +703,14 @@ class BenchmarkConfig:
 
         if needs_strata_generators:
             _add_import("from leetbench.generators import STRATA_GENERATORS")
+        if tpl_gen_imports:
+            _add_import(
+                f"from leetbench.generators import {', '.join(sorted(tpl_gen_imports))}"
+            )
+        if tpl_struct_imports:
+            _add_import(
+                f"from leetbench.structures import {', '.join(sorted(tpl_struct_imports))}"
+            )
 
         if needs_file_loader:
             _add_import("import hashlib")
@@ -684,6 +734,12 @@ class BenchmarkConfig:
 
         lines.extend(import_lines)
         lines.append("")
+
+        if needs_alnum:
+            lines.append(
+                "_ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'"
+            )
+            lines.append("")
 
         if needs_file_loader:
             lines.extend(
@@ -714,6 +770,21 @@ class BenchmarkConfig:
         if spec is not None:
             lines.append(f"PROBLEM_ID = {spec.id!r}")
             lines.append(f"PROBLEM_SLUG = {spec.slug!r}")
+            if not (standalone and spec.tier == "dataset"):
+                if spec.tier is not None:
+                    lines.append(f"TIER = {spec.tier!r}")
+                if spec.source is not None:
+                    lines.append(f"SOURCE = {spec.source!r}")
+            if spec.param_types:
+                lines.append(f"PARAM_TYPES = {tuple(spec.param_types)!r}")
+            if spec.return_type:
+                lines.append(f"RETURN_TYPE = {spec.return_type!r}")
+        elif self.tier is not None and not standalone:
+            lines.append(f"TIER = {self.tier!r}")
+            if self.source is not None:
+                lines.append(f"SOURCE = {self.source!r}")
+        if self.unordered:
+            lines.append("UNORDERED = True")
         lines.append(f"INPUT_TYPE = {self.input_type!r}")
         if self.sizes is not None:
             lines.append(f"SIZES = {list(self.sizes)!r}")
@@ -723,6 +794,11 @@ class BenchmarkConfig:
         if self.official_constraints is not None:
             lines.append(f"OFFICIAL_CONSTRAINTS = {self.official_constraints!r}")
         lines.append("")
+
+        if inlined_blocks:
+            for block in inlined_blocks:
+                lines.append(block)
+                lines.append("")
 
         if binding_lines:
             lines.extend(binding_lines)

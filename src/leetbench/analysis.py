@@ -459,7 +459,13 @@ def _fit_complexity_impl(
             disclaimer=disclaimer,
         )
 
-    if sorted_iqrs is not None and len(sorted_iqrs) > 0 and raw_samples_ns is None:
+    will_bootstrap = bool(
+        sorted_samples is not None
+        and bootstrap_iterations > 0
+        and all(len(s) >= 3 for s in sorted_samples)
+    )
+
+    if sorted_iqrs is not None and len(sorted_iqrs) > 0 and not will_bootstrap:
         noise_ratios = [
             max(0.0, iqr) / max(med, 1e-9) for iqr, med in zip(sorted_iqrs, y)
         ]
@@ -501,11 +507,8 @@ def _fit_complexity_impl(
             disclaimer=disclaimer,
         )
 
-    if (
-        sorted_samples is not None
-        and bootstrap_iterations > 0
-        and all(len(s) >= 3 for s in sorted_samples)
-    ):
+    if will_bootstrap:
+        assert sorted_samples is not None
         rng = random.Random(bootstrap_seed)
         counts: dict[str, int] = {}
         for _ in range(bootstrap_iterations):

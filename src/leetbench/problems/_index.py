@@ -461,21 +461,59 @@ def _ensure_dataset_catalog() -> tuple[
 
     from leetbench.datasets import DATASET_REPO, load_dataset_catalog
 
+    raw_catalog = load_dataset_catalog()
+    method_counts: dict[str, int] = {}
+
+    def _bump_method(raw_method: str) -> None:
+        m = raw_method.strip()
+        if not m:
+            return
+        for key in (m.lower(), _normalize_alias_key(m), _normalize_alias_key(m).replace("-", "")):
+            if key:
+                method_counts[key] = method_counts.get(key, 0) + 1
+
+    for curated_meta in _META_ENTRIES:
+        _bump_method(curated_meta.method)
+
+    seen_pre_ids: set[int] = set()
+    seen_pre_slugs: set[str] = set()
+    for entry in raw_catalog:
+        pid = int(entry["id"])
+        slug = str(entry["slug"])
+        if pid in _BY_ID or slug in _INDEX or pid in seen_pre_ids or slug in seen_pre_slugs:
+            continue
+        seen_pre_ids.add(pid)
+        seen_pre_slugs.add(slug)
+        _bump_method(str(entry.get("method") or "solve"))
+
+    def _is_ambiguous_method(raw_method: str) -> bool:
+        m = raw_method.strip()
+        if not m:
+            return True
+        return any(
+            method_counts.get(key, 0) > 1
+            for key in (m.lower(), _normalize_alias_key(m), _normalize_alias_key(m).replace("-", ""))
+            if key
+        )
+
     by_slug: dict[str, ProblemMeta] = {}
     by_id: dict[int, ProblemMeta] = {}
     alias_map: dict[str, str] = {}
     metas: list[ProblemMeta] = []
 
-    for entry in load_dataset_catalog():
+    for entry in raw_catalog:
         pid = int(entry["id"])
         slug = str(entry["slug"])
         if pid in _BY_ID or slug in _INDEX or pid in by_id or slug in by_slug:
             continue
         method = str(entry.get("method") or "solve")
+        alias_candidates = [slug.replace("-", "_")]
+        if not _is_ambiguous_method(method):
+            alias_candidates.append(method)
         aliases = tuple(
             dict.fromkeys(
                 cand
-                for cand in (slug.replace("-", "_"), method)
+                for cand in alias_candidates
                 if cand and cand != slug
             )
         )
@@ -712,7 +750,9 @@ def _apply_unordered(spec: ProblemSpec, unordered: bool) -> ProblemSpec:
         return spec
     cmp_fn = spec.compare_outputs
     if cmp_fn is None:
-        cmp_fn = _select_unordered_comparator(spec.return_type)
+        cmp_fn = _select_unordered_comparator(
+            spec.return_type, input_type=spec.input_type, slug=spec.slug
+        )
     return dataclasses.replace(spec, unordered=True, compare_outputs=cmp_fn)
 
 

@@ -538,9 +538,23 @@ def format_compare_report(result: CompareResult, *, color: bool | None = None) -
         modes.append("config.compare_outputs")
     if not modes:
         modes.append("structural equality (values_equal)")
+    ds_skipped = False
+    if result.config.tier == "dataset":
+        ds_skipped = any(
+            "Validation skipped for in-place" in c
+            or "No static dataset assertions" in c
+            for c in result.conclusions
+        )
+        if not ds_skipped:
+            modes.append("static dataset cases")
+    skip_suffix = (
+        "; static dataset validation skipped ('-> None' or no static cases)"
+        if ds_skipped
+        else ""
+    )
     lines.append(
         f"  Differential correctness: {diff_status} "
-        f"({diff.cases_checked} case(s) checked via {', '.join(modes)})"
+        f"({diff.cases_checked} case(s) checked via {', '.join(modes)}{skip_suffix})"
     )
     if diff.mismatch is not None:
         mm = diff.mismatch
@@ -861,13 +875,13 @@ def _format_stratum_result(
     if min_r >= 1.0:
         if max_r < 1.01:
             return "~1.00x (no clear edge)"
-        return f"{_fmt_range(min_r, max_r)} (trend: A)"
+        return f"{_fmt_range(min_r, max_r)} (no stat. edge; raw A)"
     if max_r <= 1.0:
         b_lo = 1.0 / max_r
         b_hi = 1.0 / min_r
         if b_hi < 1.01:
             return "~1.00x (no clear edge)"
-        return f"{_fmt_range(b_lo, b_hi)} (trend: B)"
+        return f"{_fmt_range(b_lo, b_hi)} (no stat. edge; raw B)"
     return f"{1.0 / min_r:.2f}x B – {max_r:.2f}x A"
 
 
@@ -895,7 +909,12 @@ def format_run_compact(
             use_color=use_color,
         )
     else:
-        corr = _style("Skipped", "33", use_color=use_color)
+        skip_reason = (
+            "in-place '-> None' or no static cases"
+            if result.config.tier == "dataset"
+            else "no validate() in config"
+        )
+        corr = _style(f"Skipped ({skip_reason})", "33", use_color=use_color)
     lines.append(f"  {'CORRECTNESS':<{label_w}}{corr}")
 
     if result.validation_passed is False:
@@ -944,7 +963,20 @@ def format_run_compact(
             )
         lines.append(f"  {_style(rule, '2', use_color=use_color)}")
 
+    warn_n = sum(1 for d in result.diagnostics if d.severity == "warning")
+    info_n = sum(1 for d in result.diagnostics if d.severity == "info")
     lines.append("")
+    lines.append(
+        f"  {'STATIC HINTS':<{label_w}}{warn_n} warning(s), {info_n} info"
+    )
+    lines.append(
+        "  "
+        + _style(
+            "Note: scaling is empirical (not a proof); memory is Python tracemalloc only.",
+            "2",
+            use_color=use_color,
+        )
+    )
     lines.append(
         "  " + _style("Run without --compact for the full report.", "2", use_color=use_color)
     )
@@ -1138,9 +1170,22 @@ def format_compare_compact(
         else _compare_memory_verdict(result.comparisons)
     )
     lines.append("")
-    lines.append(f"  {'Memory':<{label_w}}{mem_verdict}")
+    lines.append(f"  {'MEMORY':<{label_w}}{mem_verdict}")
+    warn_a = sum(1 for d in result.diagnostics_a if d.severity == "warning")
+    warn_b = sum(1 for d in result.diagnostics_b if d.severity == "warning")
+    lines.append(
+        f"  {'STATIC HINTS':<{label_w}}A: {warn_a} warning(s), B: {warn_b} warning(s)"
+    )
 
     lines.append("")
+    lines.append(
+        "  "
+        + _style(
+            "Note: scaling is empirical (not a proof); memory is Python tracemalloc only.",
+            "2",
+            use_color=use_color,
+        )
+    )
     lines.append(
         "  " + _style("Run without --compact for the full report.", "2", use_color=use_color)
     )

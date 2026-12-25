@@ -359,6 +359,25 @@ def _run_validate_dataset(req: dict[str, Any], status_path: Path) -> dict[str, A
     sol = load_solution(req["solution_path"], method=req.get("method"))
     config = _load_worker_config(req, stratum=None, include_cases=True)
     cases = config.dataset_cases
+    eff_param_types = config.param_types
+    eff_return_type = config.return_type or "Any"
+    eff_input_type = config.input_type
+    if cases is None and config.tier == "dataset" and config.problem_slug:
+        from leetbench.problems import get_problem
+
+        spec = get_problem(
+            config.problem_slug,
+            offline=bool(req.get("offline", False)),
+            include_cases=True,
+            unordered=bool(config.unordered or req.get("unordered", False)),
+        )
+        cases = spec.dataset_cases
+        if not eff_param_types:
+            eff_param_types = spec.param_types
+        if not config.return_type:
+            eff_return_type = spec.return_type
+        if not eff_input_type:
+            eff_input_type = spec.input_type
     if not cases:
         return {
             "ok": True,
@@ -391,9 +410,11 @@ def _run_validate_dataset(req: dict[str, Any], status_path: Path) -> dict[str, A
     passed, count, detail = validate_dataset_cases(
         _invoke_fresh,
         cases,
-        param_types=config.param_types,
-        return_type=config.return_type or "Any",
-        unordered=config.unordered,
+        param_types=eff_param_types,
+        return_type=eff_return_type,
+        unordered=bool(config.unordered or req.get("unordered", False)),
+        input_type=eff_input_type,
+        slug=config.problem_slug,
     )
 
     if passed is False:
@@ -402,16 +423,30 @@ def _run_validate_dataset(req: dict[str, Any], status_path: Path) -> dict[str, A
         reason = str(d.get("reason", "Dataset assertion failed"))
         expected_repr = str(d.get("expected_repr", ""))
         actual_repr = str(d.get("actual_repr", ""))
-        mismatch = {
-            "size": 0,
-            "stratum": "dataset",
-            "case_index": case_idx,
-            "seed": 0,
-            "inputs_repr": str(d.get("inputs_repr", "")),
-            "output_a_repr": actual_repr if label != "solution_b" else f"expected={expected_repr}",
-            "output_b_repr": actual_repr if label == "solution_b" else f"expected={expected_repr}",
-            "reason": f"{label} failed dataset case #{case_idx}: {reason}",
-        }
+        if label == "solution":
+            mismatch = {
+                "size": 0,
+                "stratum": "dataset",
+                "case_index": case_idx,
+                "seed": 0,
+                "inputs_repr": str(d.get("inputs_repr", "")),
+                "output_a_repr": "",
+                "output_b_repr": "",
+                "expected_repr": expected_repr,
+                "actual_repr": actual_repr,
+                "reason": f"{label} failed dataset case #{case_idx}: {reason}",
+            }
+        else:
+            mismatch = {
+                "size": 0,
+                "stratum": "dataset",
+                "case_index": case_idx,
+                "seed": 0,
+                "inputs_repr": str(d.get("inputs_repr", "")),
+                "output_a_repr": actual_repr if label != "solution_b" else f"expected={expected_repr}",
+                "output_b_repr": actual_repr if label == "solution_b" else f"expected={expected_repr}",
+                "reason": f"{label} failed dataset case #{case_idx}: {reason}",
+            }
         raise _WorkerMismatchError(mismatch, mismatch["reason"])
 
     note = str((detail or {}).get("note", "")) if detail else None

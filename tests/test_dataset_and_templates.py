@@ -839,3 +839,303 @@ def test_r3_compliance_no_leetcode_scraping_or_non_hf_dataset_urls() -> None:
     ):
         with pytest.raises(ConfigValidationError):
             _validate_download_url(bad_url)
+
+
+def test_audit_regressions_tier2_config_spec_cache_and_tier3_standalone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+    from leetbench.config_api import Stratum
+    from leetbench.datasets.cache import _SafeHFRedirectHandler
+    from leetbench.datasets.spec import (
+        DatasetGenerator,
+        infer_schema_from_cases,
+        is_in_place_none_return,
+    )
+    from leetbench.templates import get_template
+
+    ds_dir, cache_dir = _setup_isolated_dataset_env(tmp_path, monkeypatch)
+    env_overrides = {
+        "LEETBENCH_DATASET_DIR": str(ds_dir),
+        "LEETBENCH_CACHE_DIR": str(cache_dir),
+    }
+
+    # 1. init -p <tier2> without --standalone works offline without downloading
+    empty_cache = tmp_path / "empty_offline_cache"
+    offline_dir = tmp_path / "init_offline_thin"
+    init_off = _run_cli(
+        ["init", str(offline_dir), "-p", "42", "--offline", "--no-color"],
+        env_overrides={
+            "LEETBENCH_CACHE_DIR": str(empty_cache),
+            "LEETBENCH_OFFLINE": "1",
+        },
+    )
+    assert init_off.returncode == 0, init_off.stderr
+    thin_cfg_text = (offline_dir / "config.py").read_text(encoding="utf-8")
+    assert "TIER = 'dataset'" in thin_cfg_text
+    assert "RETURN_TYPE = 'int'" in thin_cfg_text
+
+    # 2. Running from init -p <tier2> thin wrapper preserves static dataset validation
+    thin_run_dir = tmp_path / "init_run_thin"
+    assert (
+        _run_cli(
+            ["init", str(thin_run_dir), "-p", "42", "--no-color"],
+            env_overrides=env_overrides,
+        ).returncode
+        == 0
+    )
+    (thin_run_dir / "solution.py").write_text(
+        "class Solution:\n    def trap(self, height: list[int]) -> int:\n        return 0\n",
+        encoding="utf-8",
+    )
+    run_bad = _run_cli(
+        [
+            "run",
+            "solution.py",
+            "--sizes",
+            "8,16",
+            "--strata",
+            "random",
+            "--samples",
+            "2",
+            "--warmup",
+            "0",
+            "--no-profile",
+        ],
+        cwd=thin_run_dir,
+        env_overrides=env_overrides,
+    )
+    assert run_bad.returncode == 5
+    assert "expected=" in run_bad.stderr and "actual=" in run_bad.stderr
+    assert "output_a=" not in run_bad.stderr and "output_b=" not in run_bad.stderr
+    assert "Both solutions must produce equivalent outputs" not in run_bad.stderr
+
+    # 3. Customized Tier-2 BenchmarkConfig preserves tier="dataset" validation
+    custom_tier2 = BenchmarkConfig.from_preset("trapping-rain-water").with_strata(
+        [Stratum("random", "list.random")]
+    )
+    bad_sol = _write_py(
+        tmp_path / "trap_zero.py",
+        "class Solution:\n    def trap(self, height: list[int]) -> int:\n        return 0\n",
+    )
+    with pytest.raises(DifferentialMismatchError, match="dataset case"):
+        run_benchmark(
+            bad_sol,
+            custom_tier2,
+            sizes=[8],
+            samples=2,
+            warmup=0,
+            profile=False,
+        )
+
+    # 4. Tier-3 metadata & standalone configs contain neither leetbench.problems nor leetbench.templates
+    for meta in list_templates():
+        tpl_cfg = get_template(meta.name)
+        assert tpl_cfg.tier == "template"
+        assert tpl_cfg.source == "leetbench.templates"
+        sa_src = tpl_cfg.to_config_py(standalone=True)
+        assert "leetbench.problems" not in sa_src
+        assert "leetbench.templates" not in sa_src
+
+    # 5. _ast_eval_literal unhashable Dict/Set/set(...) skipped cleanly
+    unhash_cases = parse_test_cases(
+        """
+def check(candidate):
+    assert candidate({[1, 2]}) == 1
+    assert candidate({[1]: 2}) == 1
+    assert candidate(set([[1]])) == 1
+    assert candidate(1) == 2
+""",
+        param_names=("x",),
+    )
+    assert len(unhash_cases) == 1 and unhash_cases[0]["args"] == [1]
+
+    # 6. _extract_candidate_args skips middle-omitted defaults & unknown kwargs
+    kw_cases = parse_test_cases(
+        """
+def check(candidate):
+    assert candidate(a=1, c=3) == 0
+    assert candidate(unknown=9) == 0
+    assert candidate(a=1, b=2) == 3
+    assert candidate(a=1) == 1
+""",
+        param_names=("a", "b", "c"),
+    )
+    assert kw_cases == [
+        {"args": [1, 2], "expected": 3, "compare_kind": "eq"},
+        {"args": [1], "expected": 1, "compare_kind": "eq"},
+    ]
+
+    # 7. all_sorted is False for empty/1-elem-only lists; bool excluded from ints
+    empty_schema = infer_schema_from_cases(
+        ("nums",), ("List[int]",), [{"args": [[]], "expected": 0}, {"args": [[1]], "expected": 0}]
+    )
+    assert empty_schema["param_specs"][0]["all_sorted"] is False
+    bool_iv_schema = infer_schema_from_cases(
+        ("intervals",),
+        ("List[List[int]]",),
+        [{"args": [[[True, False]]], "expected": []}],
+    )
+    assert bool_iv_schema["param_specs"][0]["is_intervals"] is False
+
+    # 8. exponential problem conservative default_sizes & is_in_place_none_return strictness
+    exp_schema = infer_schema_from_cases(
+        ("nums",), ("List[int]",), [{"args": [[1, 2, 3]], "expected": [[]]}], slug="subsets"
+    )
+    assert exp_schema["default_sizes"] == [2, 4, 6, 8]
+    assert is_in_place_none_return("Optional[ListNode]", [{"expected": None}]) is False
+    assert is_in_place_none_return("None", [{"expected": None}]) is True
+
+    # 9. validate_dataset_cases unwraps sentinel repr & handles List[List[...]] unordered vs intervals
+    ok, _, detail = validate_dataset_cases(
+        lambda head: None,
+        [{"args": [{"__type__": "list_node", "values": [1, 2]}], "expected": {"__type__": "list_node", "values": [1, 2]}, "compare_kind": "list_node"}],
+        param_types=("Optional[ListNode]",),
+        return_type="Optional[ListNode]",
+    )
+    assert ok is False and detail is not None
+    assert detail["expected_repr"] == "ListNode([1, 2])"
+    assert "__type__" not in detail["expected_repr"]
+
+    # Unordered inner+outer works for subsets/groups, rejected for intervals
+    ok_grp, _, _ = validate_dataset_cases(
+        lambda x: [[2, 1], [3]],
+        [{"args": [[1, 2, 3]], "expected": [[3], [1, 2]], "compare_kind": "eq"}],
+        param_types=("List[int]",),
+        return_type="List[List[int]]",
+        unordered=True,
+        slug="subsets",
+    )
+    assert ok_grp is True
+    ok_iv, _, det_iv = validate_dataset_cases(
+        lambda x: [[6, 2], [3, 1]],
+        [{"args": [[[1, 3], [2, 6]]], "expected": [[1, 3], [2, 6]], "compare_kind": "eq"}],
+        param_types=("List[List[int]]",),
+        return_type="List[List[int]]",
+        unordered=True,
+        slug="merge-intervals",
+        input_type="interval_list",
+    )
+    assert ok_iv is False and det_iv is not None
+
+    # Hint fires for List[List[...]] inner+outer reordering on non-interval problem
+    ok_hint, _, det_hint = validate_dataset_cases(
+        lambda x: [[2, 1], [3]],
+        [{"args": [[1, 2, 3]], "expected": [[3], [1, 2]], "compare_kind": "eq"}],
+        param_types=("List[int]",),
+        return_type="List[List[int]]",
+        unordered=False,
+        slug="subsets",
+    )
+    assert ok_hint is False and det_hint is not None and "--unordered" in det_hint["reason"]
+
+    # 10. DatasetGenerator.to_standalone_source handles stratum=None and float('inf')
+    dg = DatasetGenerator(
+        schema={"param_specs": [{"name": "x", "type": "float", "min_val": float("-inf"), "max_val": float("inf")}]}
+    )
+    _, dg_src = dg.to_standalone_source()
+    ns_dg: dict[str, Any] = {"random": random, "Any": Any, "validate_stratum": lambda s: s}
+    exec(compile(dg_src, "<dg_inf>", "exec"), ns_dg)
+    out_inf = ns_dg["generate"](4, random.Random(1), None)
+    assert isinstance(out_inf, tuple) and len(out_inf) == 1
+
+    # 11. LEETBENCH_DATASET_DIR explicit with missing split raises instead of hitting HF
+    partial_dir = tmp_path / "partial_ds"
+    partial_dir.mkdir()
+    monkeypatch.setenv("LEETBENCH_DATASET_DIR", str(partial_dir))
+    monkeypatch.setenv("LEETBENCH_CACHE_DIR", str(tmp_path / "partial_cache"))
+    monkeypatch.delenv("LEETBENCH_OFFLINE", raising=False)
+    with pytest.raises(ConfigValidationError, match="LEETBENCH_DATASET_DIR"):
+        ensure_split_cached("train")
+
+    # 12. Redirect handler enforces HTTPS + HF hosts (including apex hf.co)
+    handler = _SafeHFRedirectHandler()
+    req = urllib.request.Request("https://huggingface.co/datasets/newfacade/LeetCodeDataset/resolve/main/a.jsonl")
+    assert handler.redirect_request(req, None, 302, "Found", {}, "https://cas-bridge.xethub.hf.co/obj") is not None
+    assert handler.redirect_request(req, None, 302, "Found", {}, "https://hf.co/datasets/x") is not None
+    with pytest.raises(ConfigValidationError):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://huggingface.co/insecure")
+    with pytest.raises(ConfigValidationError):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/payload")
+
+    # 13. _is_ordered_inner_list protects ordered-pair/path/range/image problems without blocking unordered groups
+    from leetbench.problems.spec import _is_ordered_inner_list
+
+    for ordered_slug in (
+        "merge-intervals",
+        "missing-ranges",
+        "find-k-pairs-with-smallest-sums",
+        "the-skyline-problem",
+        "path-sum-ii",
+        "flipping-an-image",
+    ):
+        assert _is_ordered_inner_list("List[List[int]]", slug=ordered_slug) is True
+    for unordered_slug in ("group-anagrams", "3sum", "4sum", "subsets", "combination-sum"):
+        assert _is_ordered_inner_list("List[List[int]]", slug=unordered_slug) is False
+
+    # 14. Customized Tier-2 BenchmarkConfig with offline=True propagates offline to validate_dataset
+    import dataclasses as _dataclasses
+    from leetbench import runner as runner_mod
+
+    seen_ds_offline: list[bool] = []
+    orig_invoke = runner_mod._invoke_worker
+
+    def _spy_invoke(req_dict: dict[str, Any], *a: Any, **kw: Any) -> dict[str, Any]:
+        if req_dict.get("mode") == "validate_dataset":
+            seen_ds_offline.append(bool(req_dict.get("offline")))
+        return orig_invoke(req_dict, *a, **kw)
+
+    monkeypatch.setattr(runner_mod, "_invoke_worker", _spy_invoke)
+    _setup_isolated_dataset_env(tmp_path, monkeypatch)
+    custom_off = BenchmarkConfig.from_preset(
+        "trapping-rain-water", offline=False
+    ).with_strata([Stratum("random", "list.random")])
+    custom_off_true = _dataclasses.replace(custom_off, offline=True)
+    with pytest.raises(DifferentialMismatchError, match="dataset case"):
+        run_benchmark(bad_sol, custom_off_true, sizes=[8], samples=2, warmup=0, profile=False)
+    assert seen_ds_offline == [True]
+
+    # 15. _ingest_jsonl_into_db closes probe connection on corrupt SQLite with force=True
+    import json as _json
+    import sqlite3 as _sqlite3
+    from leetbench.datasets.cache import _ingest_jsonl_into_db
+
+    corrupt_db = tmp_path / "corrupt.sqlite"
+    corrupt_db.write_bytes(b"NOT A SQLITE DATABASE" * 50)
+    sample_jsonl = tmp_path / "sample.jsonl"
+    sample_jsonl.write_text(
+        _json.dumps(
+            {
+                "question_id": 1,
+                "task_id": "two-sum",
+                "entry_point": "twoSum",
+                "starter_code": "class Solution:\n    def twoSum(self, nums: list[int], target: int) -> list[int]:\n        pass\n",
+                "test": "def check(candidate): assert candidate([2, 7], 9) == [0, 1]\n",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    opened_ids: list[int] = []
+    closed_ids: list[int] = []
+    real_sq_connect = _sqlite3.connect
+
+    class _TrackedConn:
+        def __init__(self, c: _sqlite3.Connection) -> None:
+            self._c = c
+            opened_ids.append(id(c))
+
+        def close(self) -> None:
+            closed_ids.append(id(self._c))
+            self._c.close()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._c, name)
+
+    monkeypatch.setattr(
+        _sqlite3,
+        "connect",
+        lambda *a, **kw: _TrackedConn(real_sq_connect(*a, **kw)),
+    )
+    _ingest_jsonl_into_db(corrupt_db, sample_jsonl, split="test", force=True)
+    assert opened_ids and set(opened_ids) == set(closed_ids)

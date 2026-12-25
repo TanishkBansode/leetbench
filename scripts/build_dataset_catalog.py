@@ -35,7 +35,20 @@ FORBIDDEN_FIELDS = frozenset(
         "input_output",
     }
 )
-_ROMAN_NUMERALS = frozenset({"ii", "iii", "iv", "vi", "vii", "viii", "ix"})
+_ROMAN_NUMERALS = frozenset({"i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"})
+_TYPE_ALIASES: dict[str, str] = {
+    "list[int]": "List[int]",
+    "list[float]": "List[float]",
+    "list[str]": "List[str]",
+    "list[list[int]]": "List[List[int]]",
+    "list[list[str]]": "List[List[str]]",
+    "ListNode": "Optional[ListNode]",
+    "ListNode | None": "Optional[ListNode]",
+    "None | ListNode": "Optional[ListNode]",
+    "TreeNode": "Optional[TreeNode]",
+    "TreeNode | None": "Optional[TreeNode]",
+    "None | TreeNode": "Optional[TreeNode]",
+}
 
 
 def _validate_hf_url(url: str) -> None:
@@ -64,7 +77,7 @@ def _normalize_type_str(raw: str) -> str:
         s = s[1:-1].strip()
     s = re.sub(r"Optional\[(['\"])([A-Za-z_][A-Za-z0-9_]*)\1\]", r"Optional[\2]", s)
     s = re.sub(r"List\[(['\"])([A-Za-z_][A-Za-z0-9_]*)\1\]", r"List[\2]", s)
-    return s
+    return _TYPE_ALIASES.get(s, s)
 
 
 def _parse_starter_signature(

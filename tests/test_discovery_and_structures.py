@@ -684,3 +684,212 @@ def test_regression_values_equal_cyclic_containers_and_bool_int_keys() -> None:
     assert not values_equal({False}, {0})
     assert not values_equal(frozenset({True}), frozenset({1}))
     assert values_equal({True: "a", 2: "b"}, {True: "a", 2: "b"})
+
+
+def test_audit_regressions_structures_validators_and_unordered_return_type(
+    tmp_path: Path,
+) -> None:
+    from collections import Counter, OrderedDict, defaultdict
+    from enum import Enum, IntEnum
+    from leetbench.discovery import _apply_unordered_to_loaded, load_config
+    from leetbench.validators import (
+        compare_unordered_elements,
+        compare_unordered_lists_of_lists,
+        validate_bst,
+        validate_letter_case_permutation,
+        validate_max_depth,
+    )
+
+    # 1. Direct node.val = node self-cycles in values_equal
+    a1 = ListNode()
+    a1.val = a1
+    b1 = ListNode()
+    b1.val = b1
+    assert values_equal(a1, b1)
+
+    c1 = ListNode()
+    c2 = ListNode()
+    c1.val = c2
+    c2.val = c1
+    d1 = ListNode()
+    d2 = ListNode()
+    d1.val = d2
+    d2.val = d1
+    assert values_equal(c1, d1)
+    assert not values_equal(a1, c1)
+
+    # 2. clone_value preserves built-in container subclasses, Enum/IntEnum, and custom __new__
+    class MyDict(dict):
+        pass
+
+    class MyList(list):
+        pass
+
+    class Color(Enum):
+        RED = 1
+
+    class Code(IntEnum):
+        OK = 200
+
+    class CustomNew:
+        def __new__(cls, x: int) -> "CustomNew":
+            inst = super().__new__(cls)
+            inst.x = x
+            return inst
+
+        def __init__(self, x: int) -> None:
+            self.x = x
+
+        def __getnewargs__(self) -> tuple[int]:
+            return (self.x,)
+
+    class CustomNewNoGetNewArgs:
+        def __new__(cls, x: int) -> "CustomNewNoGetNewArgs":
+            inst = super().__new__(cls)
+            inst.x = x
+            return inst
+
+        def __init__(self, x: int) -> None:
+            self.x = x
+
+    md = MyDict({"a": [1, 2]})
+    md_c = clone_value(md)
+    assert isinstance(md_c, MyDict) and md_c == {"a": [1, 2]} and md_c["a"] is not md["a"]
+
+    ml = MyList([[1]])
+    ml_c = clone_value(ml)
+    assert isinstance(ml_c, MyList) and ml_c == [[1]] and ml_c[0] is not ml[0]
+
+    cnt_c = clone_value(Counter({"a": 3}))
+    assert isinstance(cnt_c, Counter) and cnt_c["a"] == 3
+
+    od_c = clone_value(OrderedDict([("b", 1), ("a", 2)]))
+    assert isinstance(od_c, OrderedDict) and list(od_c.items()) == [("b", 1), ("a", 2)]
+
+    dd = defaultdict(list)
+    dd["k"].append(1)
+    dd_c = clone_value(dd)
+    assert isinstance(dd_c, defaultdict) and dd_c["k"] == [1] and dd_c["k"] is not dd["k"]
+
+    assert clone_value(Color.RED) is Color.RED
+    assert clone_value(Code.OK) is Code.OK
+    cn = CustomNew(7)
+    cn_c = clone_value(cn)
+    assert isinstance(cn_c, CustomNew) and cn_c is not cn and cn_c.x == 7
+    with pytest.raises(TypeError):
+        clone_value(CustomNewNoGetNewArgs(7))
+
+    # 3. clone_value preserves tuple root-cycle and nested tuple-cycle topology
+    lst: list[object] = []
+    tup = (lst,)
+    lst.append(tup)
+    tup_c = clone_value(tup)
+    assert isinstance(tup_c, tuple) and tup_c[0] is not lst and tup_c[0][0] is tup_c
+
+    lst2: list[object] = []
+    t1 = (lst2, [1, 2])
+    t2 = (t1,)
+    lst2.append(t2)
+    t1_c = clone_value(t1)
+    assert t1_c[0][0][0] is t1_c and t1_c[1] == [1, 2] and t1_c[1] is not t1[1]
+
+    # Deeper deferred tuple graphs (t2=(t1,[1,2]), t3->t2->outer, dict with prim/non-prim keys, deque order)
+    from collections import deque as _deque
+
+    a_deep: list[object] = []
+    td1 = (a_deep,)
+    td2 = (td1, [1, 2])
+    a_deep.append(td2)
+    td2_c = clone_value(td2)
+    assert td2_c[0][0][0] is td2_c and td2_c[1] == [1, 2] and td2_c[1] is not td2[1]
+
+    lst3: list[object] = []
+    outer_t = (lst3, [9])
+    nt2 = (outer_t,)
+    nt3 = (nt2,)
+    lst3.append(nt3)
+    outer_c = clone_value(outer_t)
+    assert outer_c[0][0][0][0] is outer_c and outer_c[1] == [9] and outer_c[1] is not outer_t[1]
+
+    class _HashKey:
+        def __init__(self, k: str) -> None:
+            self.k = k
+
+        def __hash__(self) -> int:
+            return hash(self.k)
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _HashKey) and self.k == other.k
+
+    lst4: list[object] = []
+    ot4 = (lst4, [7])
+    hk = _HashKey("a")
+    d4 = {hk: (ot4,), "p": ((ot4,),)}
+    lst4.append(d4)
+    ot4_c = clone_value(ot4)
+    cd4 = ot4_c[0][0]
+    ck_list = [k for k in cd4 if isinstance(k, _HashKey)]
+    assert len(ck_list) == 1 and ck_list[0] is not hk and cd4[ck_list[0]][0] is ot4_c
+    assert cd4["p"][0][0] is ot4_c
+
+    dq_ord: _deque[object] = _deque()
+    t_dq = (dq_ord,)
+    dq_ord.extend([t_dq, 99])
+    dq_ord_c = clone_value(dq_ord)
+    assert isinstance(dq_ord_c, _deque) and dq_ord_c[1] == 99 and dq_ord_c[0][0] is dq_ord_c
+
+    # 4. NaN consistency across lists, dicts, sets, frozensets
+    nan_val = float("nan")
+    assert not values_equal([nan_val], [nan_val])
+    assert not values_equal({nan_val}, {nan_val})
+    assert not values_equal({nan_val: 1}, {nan_val: 1})
+    assert not values_equal(frozenset({nan_val}), frozenset({nan_val}))
+
+    # 5. DAG-shared TreeNode consistency across tree_to_list, validate_max_depth, validate_bst
+    shared = TreeNode(3)
+    diamond = TreeNode(2, left=shared, right=shared)
+    with pytest.raises(ValueError, match="Cycle"):
+        tree_to_list(diamond)
+    assert validate_max_depth((diamond,), 2) is False
+    assert validate_bst((diamond,), False) is False
+
+    # 6. Kelvin sign U+212A must NOT cross-fold with ASCII k/K
+    assert validate_letter_case_permutation(("\u212a",), ["\u212a"]) is True
+    assert validate_letter_case_permutation(("\u212a",), ["k", "K"]) is False
+
+    # 7. compare_unordered_elements / compare_unordered_lists_of_lists: long ListNode, dict order, cyclic isomorphism, acyclic vs cyclic ListNode sorting
+    l1 = list_to_linked_list([*range(80), 999])
+    l2 = list_to_linked_list([*range(80), 888])
+    assert compare_unordered_elements((), [l1], [l2]) is False
+    assert compare_unordered_elements((), [l1], [clone_value(l1)]) is True
+    acyc_ln = ListNode(1)
+    cyc_ln = ListNode(1)
+    cyc_ln.next = cyc_ln
+    assert compare_unordered_lists_of_lists((), [[acyc_ln, cyc_ln]], [[cyc_ln, acyc_ln]]) is True
+    assert compare_unordered_elements((), [{"a": 1, "b": 2}], [{"b": 2, "a": 1}]) is True
+    cyc_a: list[object] = []
+    cyc_a.append(cyc_a)
+    cyc_b: list[object] = []
+    cyc_b.append(cyc_b)
+    cyc_2a: list[object] = []
+    cyc_2b: list[object] = [cyc_2a]
+    cyc_2a.append(cyc_2b)
+    assert compare_unordered_elements((), [cyc_a], [cyc_b]) is True
+    assert compare_unordered_elements((), [cyc_a], [cyc_2a]) is False
+
+    # 8. Plain config.py --unordered respects RETURN_TYPE vs interval_list
+    cfg_ll = tmp_path / "cfg_ll.py"
+    cfg_ll.write_text(
+        "RETURN_TYPE = 'List[List[int]]'\nSIZES = [2, 4]\ndef generate(n, rng): return ([1]*n,)\n",
+        encoding="utf-8",
+    )
+    loaded_ll = _apply_unordered_to_loaded(load_config(cfg_ll), True)
+    assert loaded_ll.compare_outputs_fn is compare_unordered_lists_of_lists
+
+    cfg_iv = tmp_path / "cfg_iv.py"
+    cfg_iv.write_text(
+        "RETURN_TYPE = 'List[List[int]]'\nINPUT_TYPE = 'interval_list'\nSIZES = [2, 4]\ndef generate(n, rng): return ([1]*n,)\n",
+        encoding="utf-8",
+    )
+    loaded_iv = _apply_unordered_to_loaded(load_config(cfg_iv), True)
+    assert loaded_iv.compare_outputs_fn is compare_unordered_elements

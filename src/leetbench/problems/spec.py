@@ -42,14 +42,53 @@ class ProblemMeta:
     prelude: tuple[str, ...] = ()
 
 
-def _select_unordered_comparator(return_type: str) -> Callable[..., bool]:
+_ORDERED_INNER_TOKENS: tuple[str, ...] = (
+    "interval",
+    "matrix",
+    "grid",
+    "permut",
+    "coord",
+    "k-closest",
+    "pair",
+    "range",
+    "skyline",
+    "image",
+    "path",
+    "segment",
+    "triangle",
+    "queries",
+    "level-order",
+    "vertical-order",
+)
+
+
+def _is_ordered_inner_list(
+    return_type: str,
+    *,
+    input_type: str | None = None,
+    slug: str | None = None,
+) -> bool:
+    """Return True when List[List[...]] represents ordered pairs/rows (e.g. intervals)."""
+    _ = return_type
+    ctx = " ".join(part.lower() for part in (input_type, slug) if part)
+    return any(tok in ctx for tok in _ORDERED_INNER_TOKENS)
+
+
+def _select_unordered_comparator(
+    return_type: str,
+    *,
+    input_type: str | None = None,
+    slug: str | None = None,
+) -> Callable[..., bool]:
     from leetbench.validators import (
         compare_unordered_elements,
         compare_unordered_lists_of_lists,
     )
 
     norm = return_type.strip().lower().replace(" ", "")
-    if norm.startswith("list[list["):
+    if norm.startswith("list[list[") and not _is_ordered_inner_list(
+        norm, input_type=input_type, slug=slug
+    ):
         return compare_unordered_lists_of_lists
     return compare_unordered_elements
 
@@ -94,7 +133,9 @@ class ProblemSpec:
 
         cmp_fn = self.compare_outputs
         if cmp_fn is None and self.unordered:
-            cmp_fn = _select_unordered_comparator(self.return_type)
+            cmp_fn = _select_unordered_comparator(
+                self.return_type, input_type=self.input_type, slug=self.slug
+            )
 
         return BenchmarkConfig(
             sizes=tuple(self.default_sizes),
@@ -188,7 +229,9 @@ class ProblemSpec:
         eff_unordered = bool(self.unordered or unordered)
         cmp_fn = self.compare_outputs
         if cmp_fn is None and eff_unordered:
-            cmp_fn = _select_unordered_comparator(self.return_type)
+            cmp_fn = _select_unordered_comparator(
+                self.return_type, input_type=self.input_type, slug=self.slug
+            )
 
         cfg_ref: dict[str, Any] = {
             "kind": "preset",

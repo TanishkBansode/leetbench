@@ -192,10 +192,6 @@ def _resolve_runner_config(
         cfg_to_write = (
             config_input.with_sizes(sizes) if sizes is not None else config_input
         )
-        if eff_unordered and cfg_to_write.compare_outputs_fn is None:
-            from leetbench.validators import compare_unordered_elements
-
-            cfg_to_write = cfg_to_write.with_compare_outputs(compare_unordered_elements)
         tmp_cfg_path = work_dir / "_generated_config.py"
         cfg_to_write.write_config(tmp_cfg_path, standalone=False, overwrite=True)
         config = load_config(tmp_cfg_path, sizes=sizes, strata=strata)
@@ -203,6 +199,8 @@ def _resolve_runner_config(
             config = _apply_unordered_to_loaded(config, True)
             if config.config_ref is not None:
                 config.config_ref = {**config.config_ref, "unordered": True}
+        if eff_offline and config.config_ref is not None:
+            config.config_ref = {**config.config_ref, "offline": True}
         return (
             config,
             "<BenchmarkConfig>",
@@ -569,10 +567,16 @@ def _invoke_worker(
                     f"  case={m.get('case_index')} seed={m.get('seed')} "
                     f"inputs={m.get('inputs_repr')}"
                 )
-                if m.get("output_a_repr") != "":
-                    detail_lines.append(f"  output_a={m.get('output_a_repr')}")
-                if m.get("output_b_repr") != "":
-                    detail_lines.append(f"  output_b={m.get('output_b_repr')}")
+                if m.get("expected_repr") or m.get("actual_repr"):
+                    if m.get("expected_repr"):
+                        detail_lines.append(f"  expected={m.get('expected_repr')}")
+                    if m.get("actual_repr"):
+                        detail_lines.append(f"  actual={m.get('actual_repr')}")
+                else:
+                    if m.get("output_a_repr") != "":
+                        detail_lines.append(f"  output_a={m.get('output_a_repr')}")
+                    if m.get("output_b_repr") != "":
+                        detail_lines.append(f"  output_b={m.get('output_b_repr')}")
             raise DifferentialMismatchError("\n".join(detail_lines))
         raise BenchmarkRuntimeError(
             solution_label=str(data.get("solution_label", default_label)),
@@ -726,13 +730,23 @@ def _run_opcodes_nonfatal(
             timeout=timeout,
             default_label=solution_label,
         )
-    except LeetBenchError:
+    except BenchmarkTimeoutError:
         return (
             OpcodeStats(
                 measured=False,
                 opcodes=None,
                 agreed=False,
                 note="Skipped opcode pass: runtime exceeded safe settrace budget.",
+            ),
+            True,
+        )
+    except LeetBenchError as exc:
+        return (
+            OpcodeStats(
+                measured=False,
+                opcodes=None,
+                agreed=False,
+                note=f"Skipped opcode pass ({type(exc).__name__}): {exc}",
             ),
             True,
         )
@@ -775,6 +789,7 @@ def _measure_aa_noise_floor(
     timeout: float,
     work_dir: Path,
     seq_id: int,
+    progress: Callable[[str], None] | None = None,
 ) -> float:
     try:
         aa_res = _invoke_worker(
@@ -815,7 +830,18 @@ def _measure_aa_noise_floor(
             ci_dev = 0.0
         floor = max(0.05, obs_dev, ci_dev)
         return floor if math.isfinite(floor) else 0.05
-    except Exception:
+    except (
+        LeetBenchError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        statistics.StatisticsError,
+    ) as exc:
+        _emit_progress(
+            progress,
+            f"A/A noise floor measurement failed ({type(exc).__name__}: {exc}); using 5.0% fallback.",
+        )
         return 0.05
 
 
@@ -936,7 +962,7 @@ def _compute_overall_verdict(
     wins_b = sum(
         1 for c in comparisons if c.statistically_meaningful and c.faster == "B"
     )
-    min_majority = 1 if total == 1 else max(2, (total + 1) // 2)
+    min_majority = 2 if total == 2 else (total // 2) + 1
 
     if wins_a > 0 and wins_b > 0:
         if (wins_a + wins_b) >= min_majority:
@@ -1179,6 +1205,15 @@ def run_benchmark(
                 f"Validating against static dataset cases ({config.problem_slug})...",
             )
             seq_id += 1
+            eff_ds_offline = bool(
+                offline or (worker_config_ref or {}).get("offline", False)
+            )
+            if not eff_ds_offline:
+                from leetbench.config_api import BenchmarkConfig as _BenchmarkConfig
+
+                eff_ds_offline = (
+                    isinstance(config_path, _BenchmarkConfig) and config_path.offline
+                )
             ds_res = _invoke_worker(
                 {
                     "mode": "validate_dataset",
@@ -1188,7 +1223,7 @@ def run_benchmark(
                     "config_ref": worker_config_ref,
                     "recursion_limit": recursion_limit,
                     "unordered": bool(config.unordered or unordered),
-                    "offline": bool(offline),
+                    "offline": eff_ds_offline,
                     "size": 0,
                     "stratum": "dataset",
                     "solution_label": "solution",
@@ -1527,6 +1562,15 @@ def compare_solutions(
         if config.tier == "dataset":
             ds_timeout = max(float(timeout), 30.0)
             static_counts: list[int] = []
+            eff_ds_offline = bool(
+                offline or (worker_config_ref or {}).get("offline", False)
+            )
+            if not eff_ds_offline:
+                from leetbench.config_api import BenchmarkConfig as _BenchmarkConfig
+
+                eff_ds_offline = (
+                    isinstance(config_path, _BenchmarkConfig) and config_path.offline
+                )
             for sol_obj, lbl in ((sol_a, "solution_a"), (sol_b, "solution_b")):
                 _emit_progress(
                     progress,
@@ -1542,7 +1586,7 @@ def compare_solutions(
                         "config_ref": worker_config_ref,
                         "recursion_limit": recursion_limit,
                         "unordered": bool(config.unordered or unordered),
-                        "offline": bool(offline),
+                        "offline": eff_ds_offline,
                         "size": 0,
                         "stratum": "dataset",
                         "solution_label": lbl,
@@ -1781,6 +1825,7 @@ def compare_solutions(
             timeout=float(timeout),
             work_dir=work_dir,
             seq_id=seq_id,
+            progress=progress,
         )
 
         if profile:

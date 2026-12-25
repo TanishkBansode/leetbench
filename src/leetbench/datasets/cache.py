@@ -35,6 +35,38 @@ def _validate_split(split: str) -> str:
     return split
 
 
+def _is_allowed_hf_redirect_host(host: str) -> bool:
+    h = host.lower().rstrip(".")
+    return (
+        h == ALLOWED_DOWNLOAD_HOST
+        or h.endswith(f".{ALLOWED_DOWNLOAD_HOST}")
+        or h == "hf.co"
+        or h.endswith(".hf.co")
+    )
+
+
+class _SafeHFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow HTTPS redirects only to HuggingFace CDN / xethub hosts."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        parsed = urlparse(newurl)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or not _is_allowed_hf_redirect_host(host):
+            raise ConfigValidationError(
+                f"Refusing unsafe dataset redirect to {newurl!r}: "
+                "only HTTPS redirects to huggingface.co / *.huggingface.co / *.hf.co are permitted."
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _validate_download_url(url: str) -> None:
     """Enforce R3: only HuggingFace dataset URLs are permitted."""
     parsed = urlparse(url)
@@ -174,12 +206,18 @@ def _ingest_jsonl_into_db(
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if force and db_path.is_file():
+        probe: sqlite3.Connection | None = None
         try:
             probe = _connect(db_path)
             probe.execute("PRAGMA schema_version").fetchone()
-            probe.close()
         except sqlite3.DatabaseError:
+            if probe is not None:
+                probe.close()
+                probe = None
             _remove_corrupt_db_files(db_path)
+        finally:
+            if probe is not None:
+                probe.close()
 
     conn: sqlite3.Connection | None = None
     in_tx = False
@@ -257,7 +295,17 @@ def ensure_split_cached(
             if conn is not None:
                 conn.close()
 
+    dataset_dir_env = os.environ.get("LEETBENCH_DATASET_DIR", "").strip()
     local_file = _resolve_local_split_file(split)
+    if dataset_dir_env and local_file is None:
+        expected_file = (
+            Path(dataset_dir_env).expanduser() / f"LeetCodeDataset-{split}.jsonl"
+        )
+        raise ConfigValidationError(
+            f"LEETBENCH_DATASET_DIR is set to {dataset_dir_env!r}, "
+            f"but split file {expected_file} was not found. "
+            "Place the JSONL split there or unset LEETBENCH_DATASET_DIR."
+        )
     if local_file is not None:
         if progress is not None:
             progress(f"Ingesting local {DATASET_REPO} ({split}) from {local_file}...")
@@ -289,8 +337,11 @@ def ensure_split_cached(
         ) as tmp:
             tmp_path = Path(tmp.name)
             try:
-                with urllib.request.urlopen(url, timeout=_DOWNLOAD_TIMEOUT_S) as resp:
+                opener = urllib.request.build_opener(_SafeHFRedirectHandler())
+                with opener.open(url, timeout=_DOWNLOAD_TIMEOUT_S) as resp:
                     shutil.copyfileobj(resp, tmp)
+            except ConfigValidationError:
+                raise
             except Exception as exc:
                 raise ConfigValidationError(
                     f"Failed to download {DATASET_REPO} split {split!r} from {url}: {exc}. "

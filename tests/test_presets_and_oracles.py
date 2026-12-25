@@ -380,6 +380,21 @@ def test_list_problems_catalog_sorting_and_filters() -> None:
     assert resolve_problem_ref(784).tier == "curated"
     assert resolve_problem_ref("letter-case-permutation").tier == "curated"
     assert resolve_problem_ref(1).tier == "curated"
+    for ambiguous in ("search", "merge"):
+        with pytest.raises(ProblemNotFoundError):
+            resolve_problem_ref(ambiguous)
+    assert get_problem("merge-intervals").input_type == "interval_list"
+
+    # p0098 adversarial must stay safe when root.right is None
+    p98 = get_problem("validate-binary-search-tree")
+    assert p98.generate(1, random.Random(1), "adversarial")[0] is not None
+    # Also verify left-only subtree path directly doesn't crash and creates invalid BST
+    from leetbench.structures import TreeNode
+    left_only = TreeNode(10, left=TreeNode(5, right=TreeNode(8)))
+    from unittest.mock import patch
+    with patch("leetbench.problems.p0098_validate_bst.gen_bst", return_value=left_only):
+        (adv_tree,) = p98.generate(3, random.Random(1), "adversarial")
+        assert adv_tree is not None and p98.validate((adv_tree,), False) is True
 
     blind = list_problems(list_name="BLIND-75")
     assert len(blind) == 19
@@ -468,7 +483,7 @@ def test_entry_points_plugin_hook_valid_and_invalid(
 
 
 # ---------------------------------------------------------------------------
-# All 25 presets x 6 strata: determinism, constraints, standalone, oracles
+# All 26 presets x 6 strata: determinism, constraints, standalone, oracles
 # ---------------------------------------------------------------------------
 
 
@@ -555,7 +570,7 @@ def test_all_presets_standalone_config_py_isolation_and_equivalence() -> None:
             expected = spec.generate(spec.min_n, random.Random(77), stratum)
             assert values_equal(got, expected)
 
-    # Verify in a fresh subprocess that executing all 25 standalone configs
+    # Verify in a fresh subprocess that executing all 26 standalone configs
     # never imports any leetbench.problems.p* preset module or calls get_problem.
     payload_repr = repr(standalone_sources)
     sub_code = f"""

@@ -1,8 +1,8 @@
 # LeetBench
 
-A local, standard-library-first scientific benchmarking CLI and Python API for Python LeetCode solutions on **macOS (Apple Silicon)** (Python `>= 3.10`).
+A local, standard-library-first scientific benchmarking CLI and Python API for Python LeetCode solutions on **macOS (Apple Silicon)** and **Linux** (Python `>= 3.10`).
 
-LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `config.py` input generator (or benchmark directly against 26 curated Tier-1 presets, 2,840+ Tier-2 open-licensed dataset presets via `-p/--problem`, or 17 Tier-3 stratified templates via `--template`), verify correctness across stratified inputs, measure isolated execution times and Python allocations, fit empirical scaling models, inspect static AST anti-patterns and `cProfile` hotspots, and compare two implementations head-to-head.
+LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `config.py` input generator (or benchmark directly against 26 curated Tier-1 presets, 2,843 Tier-2 open-licensed dataset presets — 2,869 total — via `-p/--problem`, or 17 Tier-3 stratified templates via `--template`), verify correctness across stratified inputs, measure isolated execution times and Python allocations, fit empirical scaling models, inspect static AST anti-patterns and `cProfile` hotspots, and compare two implementations head-to-head.
 
 ---
 
@@ -12,7 +12,7 @@ LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `co
 - **Zero-edit `Solution` discovery**: Loads a `Solution` class and resolves its public method automatically (or via `--method`), providing standard LeetCode convenience imports (`ListNode`, `TreeNode`, `GraphNode`, `List`, `Dict`, `deque`, `heapq`, etc.) without masking your own definitions.
 - **Three-Tier Problem & Template Coverage (zero-network startup, lazy)**:
   - **Tier 1 (Curated)**: 26 curated presets (including Blind 75 / NeetCode 150 / Grind 75 / Top Interview 150 plus `#784 letter-case-permutation`) with zero-network N-parameterized generators, exact LeetCode constraints, and semantic validators/comparators.
-  - **Tier 2 (Dataset)**: 2,840+ additional Python problems backed by the open-licensed `newfacade/LeetCodeDataset` (`Apache-2.0`). Bundled metadata works offline (`problems list`, `problems show --offline`), while static test cases and schemas are cached lazily on demand in SQLite (`leetbench problems sync`, `--offline`, `--unordered`, or `LEETBENCH_DATASET_DIR` for air-gapped runs).
+  - **Tier 2 (Dataset)**: 2,843 additional Python problems (2,869 total with Tier 1) backed by the open-licensed `newfacade/LeetCodeDataset` (`Apache-2.0`). Bundled metadata works offline (`problems list`, `problems show --offline`), while static test cases and schemas are cached lazily on demand in SQLite (`leetbench problems sync`, `--offline`, `--unordered`, or `LEETBENCH_DATASET_DIR` for air-gapped runs).
   - **Tier 3 (Templates)**: 17 reusable stratified templates (`array`, `array-target`, `string-exp`, `tree`, `graph-dag`, etc.) via `--template <name>` and `leetbench templates list` for any unlisted or newly released problem.
 - **Stratified, deterministic input generation**: Supports built-in generators (`gen_list`, `gen_unique_sorted_list`, `gen_rotated_sorted_list`, `gen_string`, `gen_string_list`, `gen_parens_string`, `gen_intervals`, `gen_dag_edges`, `gen_char_grid`, `gen_linked_list`, `gen_binary_tree`, `gen_bst`, `gen_graph`, `gen_matrix`) and `STRATA_GENERATORS` across strata such as `random`, `sorted`, `reverse_sorted`, `repeated`, `degenerate`, and `adversarial`.
 - **Clean measurement hygiene**: Separates input generation, deep cloning (`clone_value`), `gc.collect()`, validation, `tracemalloc`, `cProfile`, and opcode tracing from the timed execution window. Calibrated inner-batch repetition (`~1 ms` per sample) pre-builds fresh `Solution()` instances and cloned arguments outside the timed loop with GC disabled only inside the timed window.
@@ -26,17 +26,17 @@ LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `co
 - **Python opcodes exclude C built-ins & C extensions**: Separate-pass opcode counting measures Python bytecode instructions executed inside solution-file frames only. Built-in/C operations such as `sum()`, `sorted()`, or `list.sort()` execute in C without emitting Python opcodes in solution frames; opcode counts are strictly supplementary and never override wall-clock scaling.
 - **`tracemalloc` is NOT total process RSS or LeetCode memory**: `tracemalloc` tracks **Python-level heap allocations** (current delta and peak traced bytes inside the call). It excludes the Python interpreter baseline, shared libraries, OS process RSS, and C-extension buffers not routed through Python's allocator, and cannot match LeetCode's online-judge memory numbers.
 - **Zero AST warnings does NOT mean optimal code**: Static AST checks (`list.pop(0)` in loops, slicing in loops, linear `in` checks, repeated sorting, copying, recursive slicing, loop allocations) are heuristic warnings only. Clean code can still have suboptimal algorithmic complexity.
-- **Bootstrap 95% CI, A/A noise floor, and majority verdicts**: On macOS `arm64`, `time.perf_counter_ns()` advances in ~41.67 ns (24 MHz counter) ticks. Even with calibrated inner batching, two implementations only produce a winner at a `(size, stratum)` cell when the bootstrap 95% CI on `A / B` excludes `1.0x` and the relative effect exceeds the measured A/A noise floor. Overall `overall_winner` further requires a non-split majority of meaningful cells and an overall geometric-mean speedup exceeding the A/A noise floor; otherwise the verdict stays `"inconclusive"`.
-- **Local hardware != LeetCode judge**: Your Apple Silicon CPU, Python version, thermal state, and background load differ from LeetCode's judge containers.
+- **Bootstrap 95% CI, A/A noise floor, and majority verdicts**: On macOS `arm64` (Apple Silicon), `time.perf_counter_ns()` advances in ~41.67 ns (24 MHz counter) ticks; on Linux, it uses `CLOCK_MONOTONIC` (typically higher nominal resolution, still subject to OS scheduling jitter). Even with calibrated inner batching, two implementations only produce a winner at a `(size, stratum)` cell when the bootstrap 95% CI on `A / B` excludes `1.0x` and the relative effect exceeds the measured A/A noise floor. Overall `overall_winner` further requires a strict majority of meaningful cells and an overall geometric-mean speedup exceeding the A/A noise floor; if both sides win meaningful cells reaching the majority threshold it reports `"mixed"`, otherwise it stays `"inconclusive"`.
+- **Local hardware != LeetCode judge**: Your local CPU (Apple Silicon, x86_64, ARM64), OS, Python version, thermal state, and background load differ from LeetCode's judge containers.
 
 ---
 
-## 2. Installation on macOS (Apple Silicon)
+## 2. Installation on macOS (Apple Silicon) & Linux
 
 LeetBench requires **Python >= 3.10** and has **zero runtime third-party dependencies** (`pytest >= 8.0` is an optional dev dependency).
 
 ```bash
-cd /Users/tanishkbansode/projects/cp-bench
+cd cp-bench
 
 # Optional: create and activate a virtual environment
 python3 -m venv .venv
@@ -56,7 +56,7 @@ python3 -m pip install -e ".[dev]"
 python3 -m pytest -v
 ```
 
-> **Note:** Passing `--no-build-isolation` to `pip install` is optional (useful in offline or air-gapped environments) and requires `setuptools >= 68.0` to already be installed in your Python environment.
+> **Note:** Passing `--no-build-isolation` to `pip install` is optional (useful in offline or air-gapped environments) and requires `setuptools >= 77.0` to already be installed in your Python environment.
 
 ---
 
@@ -68,7 +68,7 @@ Browse and inspect Tier-1 curated presets, Tier-2 dataset presets, and Tier-3 re
 ```bash
 leetbench problems list [--tier {all,curated,dataset}] [--difficulty {easy,medium,hard}] [--search QUERY] [--limit N] [--tag TAG] [--list LIST] [--kind KIND] [--json] [--no-color]
 leetbench problems show <ref> [--offline] [--json] [--no-color]
-leetbench problems sync [--split {all,train,test}] [--force] [--no-color]
+leetbench problems sync [--split {all,train,test}] [--force] [-v|--verbose] [--no-color]
 leetbench templates list [--json] [--no-color]
 ```
 
@@ -116,23 +116,25 @@ Options:
 - `--timeout FLOAT`: Hard timeout in seconds per isolated worker (default: `10.0`, must be `> 0`).
 - `--strata STRATA`: Comma-separated stratum names (e.g., `random,sorted,degenerate`).
 - `--no-profile`: Disable `cProfile` hotspot collection.
-- `--no-color`: Disable ANSI color styling in terminal reports (also respected automatically when `NO_COLOR` is set or output is not a TTY).
+- `-c`, `--compact`: Show a concise, at-a-glance summary report instead of the full 5-section report.
+- `-v`, `--verbose`: Print every individual step-by-step progress line to `stderr`.
+- `--no-color`: Disable ANSI color styling in terminal reports and progress lines (also respected automatically when `NO_COLOR` is set or output is not a TTY).
 - `--json`: Print the structured JSON report to `stdout` instead of the 5-section text report.
 - `--json-out PATH`: Write the structured JSON report to `PATH` (still prints the text report to `stdout` unless `--json` is also set).
 
-> **Live progress output:** During subprocess execution, LeetBench emits live step-by-step progress to `stderr`, keeping `stdout` and `--json` output completely clean for piping.
+> **Progress output:** By default, LeetBench displays a single-line live spinner on interactive TTYs (or deduplicated phase summaries when piped) on `stderr` and collapses to one completion line when finished, keeping `stdout` and `--json` output clean for piping. Pass `-v`/`--verbose` for step-by-step progress lines.
 
 ### `leetbench compare`
 Differentially test and benchmark two `Solution` implementations head-to-head:
 
 ```bash
-leetbench compare <solution_a.py> <solution_b.py> [--config <config.py> | -p <ref>] [OPTIONS]
+leetbench compare <solution_a.py> <solution_b.py> [--config <config.py> | -p <ref> | --template <name>] [OPTIONS]
 ```
 
-Options include all `run` options (`-p/--problem`, `--config`, `--sizes`, `--recursion-limit`, etc.) plus:
-- `--method NAME`: Explicit method name for both Solution A and Solution B (defaults to `spec.method` when `-p/--problem` is used and omitted).
-- `--method-a NAME`: Explicit method name for Solution A (defaults to `--method` or `spec.method`).
-- `--method-b NAME`: Explicit method name for Solution B (defaults to `--method` or `spec.method`).
+Options include all `run` options (`-p/--problem`, `--template`, `--config`, `--sizes`, `--recursion-limit`, `-c/--compact`, `-v/--verbose`, etc.) plus:
+- `--method NAME`: Explicit method name for both Solution A and Solution B (defaults to `spec.method` when `-p/--problem` is used, or `tpl_meta.method` when `--template` is used, and omitted).
+- `--method-a NAME`: Explicit method name for Solution A (defaults to `--method`, `spec.method`, or `tpl_meta.method`).
+- `--method-b NAME`: Explicit method name for Solution B (defaults to `--method`, `spec.method`, or `tpl_meta.method`).
 
 ### Exit Codes
 | Code | Meaning |
@@ -254,6 +256,9 @@ run_res = run_benchmark(
     sizes=[250, 500, 1000, 2000],
     recursion_limit=None,
     profile=True,
+    unordered=False,
+    offline=False,
+    progress=None,
 )
 print(format_run_report(run_res))
 json_payload = to_json_dict(run_res)
@@ -271,10 +276,10 @@ print(format_compare_report(cmp_res))
 
 You can also use standalone helpers directly:
 - `load_solution(path, method=None) -> LoadedSolution`
-- `load_config(path, strata=None) -> LoadedConfig`
+- `load_config(path, *, sizes=None, strata=None) -> LoadedConfig`
 - `discover_config(solution_paths, start_dir=None) -> Path`
 - `validate_generator_compatibility(solution_info, config, seed=42) -> None`
-- `fit_complexity(points, stratum="default", iqrs_ns=None, raw_samples_ns=None) -> ScalingResult`
+- `fit_complexity(points, *, stratum="default", iqrs_ns=None, raw_samples_ns=None, bootstrap_iterations=300, bootstrap_seed=42, bootstrap_threshold=0.75) -> ScalingResult`
 - `fit_opcode_scaling(points, stratum="default") -> ScalingResult`
 - `analyze_ast(file_path) -> list[DiagnosticWarning]`
 
@@ -301,7 +306,7 @@ Top-level keys:
 
 ## 7. Copy-Pasteable End-to-End Examples
 
-All four examples live under `examples/` and align with official LeetCode problem constraints (including `OFFICIAL_CONSTRAINTS`, `MIN_N`, and `OFFICIAL_MAX_N` metadata):
+All four examples live under `examples/` (examples 01, 02, and 04 align with official LeetCode problem constraints and include `OFFICIAL_CONSTRAINTS`, `MIN_N`, and `OFFICIAL_MAX_N` metadata; example 03 is a standalone Python data-structure microbenchmark):
 
 ### Example 1: Linear Search vs. Binary Search (`O(N)` vs. `O(log N)`)
 Strictly increasing unique values and targets within `[-9999, 9999]` across `SIZES = [250, 1000, 4000, 10000]`:

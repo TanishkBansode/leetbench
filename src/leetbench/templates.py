@@ -22,8 +22,8 @@ from leetbench.generators import (
     gen_unique_sorted_list,
 )
 from leetbench.models import ConfigValidationError
+from leetbench.problems.spec import _select_unordered_comparator
 from leetbench.structures import ListNode, TreeNode
-from leetbench.validators import compare_unordered_elements
 
 _ALNUM: Final[str] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
@@ -759,6 +759,11 @@ def get_template(name: str, *, unordered: bool = False) -> BenchmarkConfig:
     """Return a BenchmarkConfig for a Tier-3 template."""
     meta = get_template_meta(name)
     strata = _TEMPLATE_STRATA[meta.name]
+    cmp_fn = (
+        _select_unordered_comparator(meta.return_type, input_type=meta.input_type)
+        if unordered
+        else None
+    )
     return BenchmarkConfig(
         sizes=meta.default_sizes,
         strata=strata,
@@ -768,7 +773,10 @@ def get_template(name: str, *, unordered: bool = False) -> BenchmarkConfig:
         min_n=1,
         official_max_n=None,
         validate_fn=None,
-        compare_outputs_fn=compare_unordered_elements if unordered else None,
+        compare_outputs_fn=cmp_fn,
+        tier="template",
+        source="leetbench.templates",
+        unordered=bool(unordered),
     )
 
 
