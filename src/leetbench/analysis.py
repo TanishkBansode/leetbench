@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import math
+import random
 import statistics
 from pathlib import Path
 from typing import Final, Sequence
@@ -21,6 +22,12 @@ SCALING_DISCLAIMER: Final[str] = (
 DIAGNOSTICS_NOTE: Final[str] = (
     "Static diagnostics detect common Python performance pitfalls heuristically. "
     "Zero warnings does not imply that an implementation is algorithmically optimal."
+)
+
+OPCODE_NOTE: Final[str] = (
+    "Python opcode counts measure bytecode instructions executed inside solution-file "
+    "frames only (excluding C built-ins and C extensions such as sum(), sorted(), or "
+    "list.sort()). Opcode counts are supplementary and never override wall-clock scaling."
 )
 
 _HASH_TYPES: Final[frozenset[str]] = frozenset(
@@ -51,6 +58,9 @@ def _inconclusive_scaling(
     candidates: list[ModelFit] | None = None,
     best_fit: ModelFit | None = None,
     runner_up: ModelFit | None = None,
+    disclaimer: str = SCALING_DISCLAIMER,
+    bootstrap_support: float | None = None,
+    bootstrap_distribution: dict[str, float] | None = None,
 ) -> ScalingResult:
     return ScalingResult(
         stratum=stratum,
@@ -62,7 +72,9 @@ def _inconclusive_scaling(
         best_fit=best_fit,
         runner_up=runner_up,
         candidates=candidates if candidates is not None else [],
-        disclaimer=SCALING_DISCLAIMER,
+        disclaimer=disclaimer,
+        bootstrap_support=bootstrap_support,
+        bootstrap_distribution=bootstrap_distribution,
     )
 
 
@@ -115,7 +127,7 @@ def _fit_growth_model(
     mse = sse / m
     nrmse = math.sqrt(mse) / mean_y
     r2 = (1.0 - sse / ss_tot) if ss_tot > 0.0 else (1.0 if sse == 0.0 else 0.0)
-    k = 2 if b > 0.0 else 1
+    k = 2
     bic = m * math.log(max(mse, 1e-18)) + k * math.log(m)
 
     return ModelFit(
@@ -129,100 +141,41 @@ def _fit_growth_model(
     )
 
 
-def fit_complexity(
-    points: Sequence[tuple[int, float]],
+def _classify_medians(
+    sizes_used: list[int],
+    y: list[float],
     *,
-    stratum: str = "default",
-    iqrs_ns: Sequence[float] | None = None,
-) -> ScalingResult:
-    """Fit empirical runtime scaling against standard asymptotic complexity models."""
-    if iqrs_ns is not None and len(iqrs_ns) != len(points):
-        raise ValueError(
-            f"iqrs_ns length ({len(iqrs_ns)}) must match points length ({len(points)})"
-        )
-
-    if not points:
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason="No measurement points provided.",
-            sizes_used=[],
-            medians_ns=[],
-        )
-
-    if iqrs_ns is not None:
-        combined = sorted(
-            ((int(n), float(y), float(iqr)) for (n, y), iqr in zip(points, iqrs_ns)),
-            key=lambda item: item[0],
-        )
-        sizes_used = [item[0] for item in combined]
-        y = [item[1] for item in combined]
-        sorted_iqrs: list[float] | None = [item[2] for item in combined]
-    else:
-        combined_pts = sorted(
-            ((int(n), float(y)) for n, y in points),
-            key=lambda item: item[0],
-        )
-        sizes_used = [item[0] for item in combined_pts]
-        y = [item[1] for item in combined_pts]
-        sorted_iqrs = None
-
-    distinct_sizes = len(set(sizes_used))
-    if distinct_sizes < 4:
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason=f"Fewer than 4 distinct input sizes ({distinct_sizes}); cannot reliably fit scaling.",
-            sizes_used=sizes_used,
-            medians_ns=y,
-        )
-
-    min_size = min(sizes_used)
-    max_size = max(sizes_used)
-    if min_size <= 0 or (max_size / min_size) < 4.0:
-        ratio = (max_size / min_size) if min_size > 0 else 0.0
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason=(
-                f"Input size dynamic range ({ratio:.2f}x) is < 4.0x; "
-                "insufficient span to distinguish complexity classes."
-            ),
-            sizes_used=sizes_used,
-            medians_ns=y,
-        )
-
+    enforce_min_span: bool = True,
+) -> tuple[
+    str,
+    bool,
+    str,
+    ModelFit | None,
+    ModelFit | None,
+    list[ModelFit],
+]:
     if any(not math.isfinite(val) for val in y):
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason="Non-finite runtime measurement encountered.",
-            sizes_used=sizes_used,
-            medians_ns=y,
+        return (
+            "inconclusive",
+            True,
+            "Non-finite runtime measurement encountered.",
+            None,
+            None,
+            [],
         )
-
-    mean_y = sum(y) / len(y)
-    if mean_y <= 0.0:
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason="Mean runtime is <= 0; cannot normalize model fit errors.",
-            sizes_used=sizes_used,
-            medians_ns=y,
-        )
-
-    if sorted_iqrs is not None and len(sorted_iqrs) > 0:
-        noise_ratios = [
-            max(0.0, iqr) / max(med, 1e-9) for iqr, med in zip(sorted_iqrs, y)
-        ]
-        median_noise = statistics.median(noise_ratios)
-        if median_noise > 0.35:
-            return _inconclusive_scaling(
-                stratum=stratum,
-                reason=(
-                    f"High measurement noise (median IQR/median = {median_noise:.2f} > 0.35); "
-                    "scaling classification would be unreliable."
-                ),
-                sizes_used=sizes_used,
-                medians_ns=y,
-            )
 
     m = len(y)
+    mean_y = sum(y) / m
+    if mean_y <= 0.0:
+        return (
+            "inconclusive",
+            True,
+            "Mean runtime is <= 0; cannot normalize model fit errors.",
+            None,
+            None,
+            [],
+        )
+
     ss_tot = sum((yi - mean_y) ** 2 for yi in y)
     o1_sse = ss_tot
     o1_mse = o1_sse / m
@@ -283,62 +236,53 @@ def fit_complexity(
             )
         )
 
-    valid_growth = [
-        c for c in candidates if c.valid and c.complexity != "O(1)"
-    ]
+    valid_growth = [c for c in candidates if c.valid and c.complexity != "O(1)"]
     growth_ratio = max(y) / max(min(y), 1e-9)
     span_ns = max(y) - min(y)
 
-    strong_growth = any(
+    strong_growth = (not enforce_min_span or span_ns >= 200.0) and any(
         c.r2 is not None and c.r2 >= 0.95 and c.nrmse < (o1_fit.nrmse - 0.04)
         for c in valid_growth
     )
 
     if o1_fit.nrmse <= 0.12 and growth_ratio <= 1.30 and not strong_growth:
-        sorted_growth = sorted(valid_growth, key=lambda c: c.bic)
-        runner_up = sorted_growth[0] if sorted_growth else None
-        return ScalingResult(
-            stratum=stratum,
-            classification="O(1)",
-            is_inconclusive=False,
-            reason=(
+        return (
+            "O(1)",
+            False,
+            (
                 f"Runtime remained nearly flat across sizes "
                 f"(growth_ratio={growth_ratio:.2f} <= 1.30, O(1) NRMSE={o1_fit.nrmse:.3f} <= 0.12)."
             ),
-            sizes_used=sizes_used,
-            medians_ns=y,
-            best_fit=o1_fit,
-            runner_up=runner_up,
-            candidates=candidates,
-            disclaimer=SCALING_DISCLAIMER,
+            o1_fit,
+            None,
+            candidates,
         )
 
-    if span_ns < 200.0:
+    if enforce_min_span and span_ns < 200.0:
         ranked_growth = sorted(valid_growth, key=lambda c: c.bic)
         best = ranked_growth[0] if ranked_growth else o1_fit
         runner_up = ranked_growth[1] if len(ranked_growth) > 1 else None
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason=(
+        return (
+            "inconclusive",
+            True,
+            (
                 f"Total observed runtime span ({span_ns:.1f} ns < 200.0 ns) is too small to "
                 "separate genuine asymptotic scaling from sub-microsecond timer quantization "
                 "or call-overhead jitter."
             ),
-            sizes_used=sizes_used,
-            medians_ns=y,
-            candidates=candidates,
-            best_fit=best,
-            runner_up=runner_up,
+            best,
+            runner_up,
+            candidates,
         )
 
     if not valid_growth:
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason="No candidate growth model achieved a positive scaling slope.",
-            sizes_used=sizes_used,
-            medians_ns=y,
-            candidates=candidates,
-            best_fit=o1_fit,
+        return (
+            "inconclusive",
+            True,
+            "No candidate growth model achieved a positive scaling slope.",
+            o1_fit,
+            None,
+            candidates,
         )
 
     ranked_growth = sorted(valid_growth, key=lambda c: c.bic)
@@ -346,31 +290,26 @@ def fit_complexity(
     runner_up = ranked_growth[1] if len(ranked_growth) > 1 else None
 
     if best.nrmse > 0.15:
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason=(
+        return (
+            "inconclusive",
+            True,
+            (
                 f"Best candidate {best.complexity} has high normalized error "
                 f"(NRMSE={best.nrmse:.3f} > 0.15)."
             ),
-            sizes_used=sizes_used,
-            medians_ns=y,
-            candidates=candidates,
-            best_fit=best,
-            runner_up=runner_up,
+            best,
+            runner_up,
+            candidates,
         )
 
     if best.complexity != "O(1)" and best.r2 is not None and best.r2 < 0.90:
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason=(
-                f"Best candidate {best.complexity} has low R^2 "
-                f"({best.r2:.3f} < 0.90)."
-            ),
-            sizes_used=sizes_used,
-            medians_ns=y,
-            candidates=candidates,
-            best_fit=best,
-            runner_up=runner_up,
+        return (
+            "inconclusive",
+            True,
+            f"Best candidate {best.complexity} has low R^2 ({best.r2:.3f} < 0.90).",
+            best,
+            runner_up,
+            candidates,
         )
 
     if (
@@ -378,48 +317,316 @@ def fit_complexity(
         and abs(runner_up.nrmse - best.nrmse) < 0.025
         and abs(runner_up.bic - best.bic) < 2.0
     ):
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason=(
+        return (
+            "inconclusive",
+            True,
+            (
                 f"Ambiguous fit between {best.complexity} (NRMSE={best.nrmse:.3f}, BIC={best.bic:.2f}) "
                 f"and {runner_up.complexity} (NRMSE={runner_up.nrmse:.3f}, BIC={runner_up.bic:.2f})."
             ),
-            sizes_used=sizes_used,
-            medians_ns=y,
-            candidates=candidates,
-            best_fit=best,
-            runner_up=runner_up,
+            best,
+            runner_up,
+            candidates,
         )
 
     if best.complexity != "O(1)" and growth_ratio < 1.35:
-        return _inconclusive_scaling(
-            stratum=stratum,
-            reason=(
+        return (
+            "inconclusive",
+            True,
+            (
                 f"Observed runtime growth ({growth_ratio:.2f}x < 1.35x) is too small "
                 "to distinguish growth classes reliably from timing jitter."
             ),
-            sizes_used=sizes_used,
-            medians_ns=y,
-            candidates=candidates,
-            best_fit=best,
-            runner_up=runner_up,
+            best,
+            runner_up,
+            candidates,
         )
 
     r2_text = f"{best.r2:.4f}" if best.r2 is not None else "N/A"
-    return ScalingResult(
-        stratum=stratum,
-        classification=best.complexity,
-        is_inconclusive=False,
-        reason=(
+    return (
+        best.complexity,
+        False,
+        (
             f"Best fit {best.complexity} selected by lowest BIC ({best.bic:.2f}), "
             f"NRMSE={best.nrmse:.3f}, R^2={r2_text}."
         ),
+        best,
+        runner_up,
+        candidates,
+    )
+
+
+def _fit_complexity_impl(
+    points: Sequence[tuple[int, float]],
+    *,
+    stratum: str = "default",
+    iqrs_ns: Sequence[float] | None = None,
+    raw_samples_ns: Sequence[Sequence[float]] | None = None,
+    bootstrap_iterations: int = 300,
+    bootstrap_seed: int = 42,
+    bootstrap_threshold: float = 0.75,
+    enforce_min_span: bool = True,
+    disclaimer: str = SCALING_DISCLAIMER,
+) -> ScalingResult:
+    if iqrs_ns is not None and len(iqrs_ns) != len(points):
+        raise ValueError(
+            f"iqrs_ns length ({len(iqrs_ns)}) must match points length ({len(points)})"
+        )
+    if raw_samples_ns is not None:
+        if len(raw_samples_ns) != len(points):
+            raise ValueError(
+                f"raw_samples_ns length ({len(raw_samples_ns)}) must match points length ({len(points)})"
+            )
+        for idx, seq in enumerate(raw_samples_ns):
+            if len(seq) == 0:
+                raise ValueError(
+                    f"raw_samples_ns[{idx}] must be a non-empty sequence"
+                )
+
+    if not points:
+        return _inconclusive_scaling(
+            stratum=stratum,
+            reason="No measurement points provided.",
+            sizes_used=[],
+            medians_ns=[],
+            disclaimer=disclaimer,
+        )
+
+    indices = sorted(range(len(points)), key=lambda i: int(points[i][0]))
+    sizes_used = [int(points[i][0]) for i in indices]
+    y = [float(points[i][1]) for i in indices]
+    sorted_iqrs: list[float] | None = (
+        [float(iqrs_ns[i]) for i in indices] if iqrs_ns is not None else None
+    )
+    sorted_samples: list[list[float]] | None = (
+        [[float(v) for v in raw_samples_ns[i]] for i in indices]
+        if raw_samples_ns is not None
+        else None
+    )
+
+    distinct_sizes = len(set(sizes_used))
+    if distinct_sizes < 4:
+        return _inconclusive_scaling(
+            stratum=stratum,
+            reason=f"Fewer than 4 distinct input sizes ({distinct_sizes}); cannot reliably fit scaling.",
+            sizes_used=sizes_used,
+            medians_ns=y,
+            disclaimer=disclaimer,
+        )
+
+    min_size = min(sizes_used)
+    max_size = max(sizes_used)
+    if min_size <= 0 or (max_size / min_size) < 4.0:
+        ratio = (max_size / min_size) if min_size > 0 else 0.0
+        return _inconclusive_scaling(
+            stratum=stratum,
+            reason=(
+                f"Input size dynamic range ({ratio:.2f}x) is < 4.0x; "
+                "insufficient span to distinguish complexity classes."
+            ),
+            sizes_used=sizes_used,
+            medians_ns=y,
+            disclaimer=disclaimer,
+        )
+
+    if any(not math.isfinite(val) for val in y):
+        return _inconclusive_scaling(
+            stratum=stratum,
+            reason="Non-finite runtime measurement encountered.",
+            sizes_used=sizes_used,
+            medians_ns=y,
+            disclaimer=disclaimer,
+        )
+
+    if sorted_samples is not None and any(
+        not math.isfinite(val) for seq in sorted_samples for val in seq
+    ):
+        return _inconclusive_scaling(
+            stratum=stratum,
+            reason="Non-finite runtime sample encountered.",
+            sizes_used=sizes_used,
+            medians_ns=y,
+            disclaimer=disclaimer,
+        )
+
+    mean_y = sum(y) / len(y)
+    if mean_y <= 0.0:
+        return _inconclusive_scaling(
+            stratum=stratum,
+            reason="Mean runtime is <= 0; cannot normalize model fit errors.",
+            sizes_used=sizes_used,
+            medians_ns=y,
+            disclaimer=disclaimer,
+        )
+
+    if sorted_iqrs is not None and len(sorted_iqrs) > 0 and raw_samples_ns is None:
+        noise_ratios = [
+            max(0.0, iqr) / max(med, 1e-9) for iqr, med in zip(sorted_iqrs, y)
+        ]
+        median_noise = statistics.median(noise_ratios)
+        if median_noise > 0.35:
+            return _inconclusive_scaling(
+                stratum=stratum,
+                reason=(
+                    f"High measurement noise (median IQR/median = {median_noise:.2f} > 0.35); "
+                    "scaling classification would be unreliable."
+                ),
+                sizes_used=sizes_used,
+                medians_ns=y,
+                disclaimer=disclaimer,
+            )
+
+    (
+        point_cls,
+        point_inconc,
+        point_reason,
+        best_fit,
+        runner_up,
+        candidates,
+    ) = _classify_medians(
+        sizes_used,
+        y,
+        enforce_min_span=enforce_min_span,
+    )
+
+    if point_inconc:
+        return _inconclusive_scaling(
+            stratum=stratum,
+            reason=point_reason,
+            sizes_used=sizes_used,
+            medians_ns=y,
+            candidates=candidates,
+            best_fit=best_fit,
+            runner_up=runner_up,
+            disclaimer=disclaimer,
+        )
+
+    if (
+        sorted_samples is not None
+        and bootstrap_iterations > 0
+        and all(len(s) >= 3 for s in sorted_samples)
+    ):
+        rng = random.Random(bootstrap_seed)
+        counts: dict[str, int] = {}
+        for _ in range(bootstrap_iterations):
+            boot_medians = [
+                float(statistics.median(rng.choices(s_i, k=len(s_i))))
+                for s_i in sorted_samples
+            ]
+            boot_cls, _, _, _, _, _ = _classify_medians(
+                sizes_used,
+                boot_medians,
+                enforce_min_span=enforce_min_span,
+            )
+            counts[boot_cls] = counts.get(boot_cls, 0) + 1
+
+        dist = {
+            cls: cnt / bootstrap_iterations
+            for cls, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        }
+        support = dist.get(point_cls, 0.0)
+        if support < bootstrap_threshold:
+            comp = sorted(
+                (
+                    (cls, cnt)
+                    for cls, cnt in counts.items()
+                    if cls not in (point_cls, "inconclusive")
+                ),
+                key=lambda kv: (-kv[1], kv[0]),
+            )
+            point_cnt = counts.get(point_cls, 0)
+            if comp and (comp[0][1] / bootstrap_iterations) >= 0.10:
+                comp_cls, comp_cnt = comp[0]
+                comp_frac = comp_cnt / bootstrap_iterations
+                reason = (
+                    f"Bootstrap resampling unstable "
+                    f"({point_cnt}/{bootstrap_iterations} = {support:.0%} {point_cls}, "
+                    f"{comp_cnt}/{bootstrap_iterations} = {comp_frac:.0%} {comp_cls}): "
+                    f"cannot separate {point_cls} from {comp_cls}."
+                )
+            else:
+                reason = (
+                    f"Bootstrap resampling unstable "
+                    f"({point_cnt}/{bootstrap_iterations} = {support:.0%} {point_cls}): "
+                    "per-size timing distributions are too noisy/overlapping to classify reliably."
+                )
+            return _inconclusive_scaling(
+                stratum=stratum,
+                reason=reason,
+                sizes_used=sizes_used,
+                medians_ns=y,
+                candidates=candidates,
+                best_fit=best_fit,
+                runner_up=runner_up,
+                disclaimer=disclaimer,
+                bootstrap_support=support,
+                bootstrap_distribution=dist,
+            )
+
+        return ScalingResult(
+            stratum=stratum,
+            classification=point_cls,
+            is_inconclusive=False,
+            reason=point_reason,
+            sizes_used=sizes_used,
+            medians_ns=y,
+            best_fit=best_fit,
+            runner_up=runner_up,
+            candidates=candidates,
+            disclaimer=disclaimer,
+            bootstrap_support=support,
+            bootstrap_distribution=dist,
+        )
+
+    return ScalingResult(
+        stratum=stratum,
+        classification=point_cls,
+        is_inconclusive=False,
+        reason=point_reason,
         sizes_used=sizes_used,
         medians_ns=y,
-        best_fit=best,
+        best_fit=best_fit,
         runner_up=runner_up,
         candidates=candidates,
+        disclaimer=disclaimer,
+    )
+
+
+def fit_complexity(
+    points: Sequence[tuple[int, float]],
+    *,
+    stratum: str = "default",
+    iqrs_ns: Sequence[float] | None = None,
+    raw_samples_ns: Sequence[Sequence[float]] | None = None,
+    bootstrap_iterations: int = 300,
+    bootstrap_seed: int = 42,
+    bootstrap_threshold: float = 0.75,
+) -> ScalingResult:
+    """Fit empirical runtime scaling against standard asymptotic complexity models."""
+    return _fit_complexity_impl(
+        points,
+        stratum=stratum,
+        iqrs_ns=iqrs_ns,
+        raw_samples_ns=raw_samples_ns,
+        bootstrap_iterations=bootstrap_iterations,
+        bootstrap_seed=bootstrap_seed,
+        bootstrap_threshold=bootstrap_threshold,
+        enforce_min_span=True,
         disclaimer=SCALING_DISCLAIMER,
+    )
+
+
+def fit_opcode_scaling(
+    points: Sequence[tuple[int, int]],
+    *,
+    stratum: str = "default",
+) -> ScalingResult:
+    """Fit empirical Python opcode scaling against standard asymptotic complexity models."""
+    return _fit_complexity_impl(
+        [(int(n), float(op)) for n, op in points],
+        stratum=stratum,
+        enforce_min_span=False,
+        disclaimer=OPCODE_NOTE,
     )
 
 

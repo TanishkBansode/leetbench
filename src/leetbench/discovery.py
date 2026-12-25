@@ -10,7 +10,7 @@ import sys
 import uuid
 from collections import Counter, defaultdict, deque
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Final, List, Optional, Sequence, Set, Tuple
 
 from leetbench.generators import DEFAULT_STRATA
 from leetbench.models import (
@@ -21,6 +21,97 @@ from leetbench.models import (
     SolutionInfo,
 )
 from leetbench.structures import GraphNode, ListNode, TreeNode
+
+
+DEFAULT_ADAPTIVE_SIZES: Final[tuple[int, ...]] = (
+    25,
+    65,
+    160,
+    400,
+    1000,
+    2500,
+    6400,
+    16000,
+)
+
+
+def _walk_up_for_config(start_dir: Path, max_levels: int) -> Path | None:
+    try:
+        home = Path.home().resolve()
+    except RuntimeError:
+        home = None
+
+    current = start_dir
+    for _ in range(max_levels):
+        if current == current.parent or (home is not None and current == home):
+            break
+        if (current / ".git").exists():
+            break
+        parent = current.parent
+        if parent == parent.parent:
+            break
+        candidate = parent / "config.py"
+        if candidate.is_file():
+            return candidate
+        current = parent
+    return None
+
+
+def discover_config(
+    solution_paths: Sequence[str | Path],
+    *,
+    start_dir: str | Path | None = None,
+) -> Path:
+    """Locate a nearby config.py for the given solution file(s)."""
+    sol_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for sol_path in solution_paths:
+        sol_dir = Path(sol_path).expanduser().resolve().parent
+        if sol_dir not in seen_dirs:
+            seen_dirs.add(sol_dir)
+            sol_dirs.append(sol_dir)
+
+    if sol_dirs:
+        found_configs: list[Path] = []
+        seen_configs: set[Path] = set()
+        for sol_dir in sol_dirs:
+            candidate = sol_dir / "config.py"
+            if candidate.is_file():
+                resolved_candidate = candidate.resolve()
+                if resolved_candidate not in seen_configs:
+                    seen_configs.add(resolved_candidate)
+                    found_configs.append(resolved_candidate)
+        if len(found_configs) > 1:
+            joined = ", ".join(str(p) for p in found_configs)
+            raise ConfigValidationError(
+                f"Multiple config.py files found across solution directories "
+                f"({joined}). Pass --config PATH explicitly."
+            )
+        if len(found_configs) == 1:
+            return found_configs[0]
+
+    cwd = (
+        Path(start_dir).expanduser().resolve()
+        if start_dir
+        else Path.cwd().resolve()
+    )
+    cwd_candidate = cwd / "config.py"
+    if cwd_candidate.is_file():
+        return cwd_candidate
+
+    if sol_dirs:
+        found_up = _walk_up_for_config(sol_dirs[0], 3)
+        if found_up is not None:
+            return found_up
+
+    found_cwd_up = _walk_up_for_config(cwd, 2)
+    if found_cwd_up is not None:
+        return found_cwd_up
+
+    raise FileNotFoundError(
+        "Could not find config.py near solution file(s) or current directory. "
+        "Pass --config PATH or run 'leetbench init' to scaffold a config.py."
+    )
 
 
 def _inject_solution_prelude(module_dict: dict[str, Any]) -> None:
@@ -280,28 +371,31 @@ def load_config(
         inject_prelude=False,
     )
 
-    if not hasattr(module, "SIZES"):
-        raise ConfigValidationError(f"Missing required 'SIZES' in {resolved}")
-    raw_sizes = getattr(module, "SIZES")
-    if not isinstance(raw_sizes, (list, tuple)) or len(raw_sizes) == 0:
-        raise ConfigValidationError(
-            f"'SIZES' in {resolved} must be a non-empty list or tuple of positive integers"
-        )
-    seen_sizes: set[int] = set()
-    sizes: list[int] = []
-    for s in raw_sizes:
-        if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
+    if not hasattr(module, "SIZES") or getattr(module, "SIZES") is None:
+        sizes = list(DEFAULT_ADAPTIVE_SIZES)
+        sizes_explicit = False
+    else:
+        raw_sizes = getattr(module, "SIZES")
+        if not isinstance(raw_sizes, (list, tuple)) or len(raw_sizes) == 0:
             raise ConfigValidationError(
-                f"Invalid size {s!r} in 'SIZES' ({resolved}): "
-                f"all sizes must be strictly positive integers"
+                f"'SIZES' in {resolved} must be a non-empty list or tuple of positive integers"
             )
-        if s in seen_sizes:
-            raise ConfigValidationError(
-                f"Duplicate size {s} in 'SIZES' ({resolved}): sizes must be unique"
-            )
-        seen_sizes.add(s)
-        sizes.append(s)
-    sizes.sort()
+        seen_sizes: set[int] = set()
+        sizes = []
+        for s in raw_sizes:
+            if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
+                raise ConfigValidationError(
+                    f"Invalid size {s!r} in 'SIZES' ({resolved}): "
+                    f"all sizes must be strictly positive integers"
+                )
+            if s in seen_sizes:
+                raise ConfigValidationError(
+                    f"Duplicate size {s} in 'SIZES' ({resolved}): sizes must be unique"
+                )
+            seen_sizes.add(s)
+            sizes.append(s)
+        sizes.sort()
+        sizes_explicit = True
 
     if not hasattr(module, "generate"):
         raise ConfigValidationError(f"Missing required 'generate' function in {resolved}")
@@ -434,6 +528,7 @@ def load_config(
         generate_fn=generate_fn,
         validate_fn=validate_fn,
         compare_outputs_fn=compare_outputs_fn,
+        sizes_explicit=sizes_explicit,
     )
 
 

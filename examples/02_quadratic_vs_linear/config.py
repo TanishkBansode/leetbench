@@ -5,7 +5,7 @@ import random
 from leetbench.generators import gen_list
 
 INPUT_TYPE = "integer_list_and_target"
-SIZES = [250, 500, 1000, 2000]
+SIZES = [250, 500, 1000, 2000, 4000]
 STRATA = ["random", "adversarial"]
 
 

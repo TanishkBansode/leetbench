@@ -1,6 +1,6 @@
 # LeetBench
 
-A local, standard-library-first scientific benchmarking CLI and Python API for Python LeetCode solutions on **macOS (Apple Silicon)** (Python `>= 3.11`).
+A local, standard-library-first scientific benchmarking CLI and Python API for Python LeetCode solutions on **macOS (Apple Silicon)** (Python `>= 3.10`).
 
 LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `config.py` input generator, verify correctness across stratified inputs, measure isolated execution times and Python allocations, fit empirical scaling models, inspect static AST anti-patterns and `cProfile` hotspots, and compare two implementations head-to-head.
 
@@ -11,22 +11,25 @@ LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `co
 ### What LeetBench Does
 - **Zero-edit `Solution` discovery**: Loads a `Solution` class and resolves its public method automatically (or via `--method`), providing standard LeetCode convenience imports (`ListNode`, `TreeNode`, `GraphNode`, `List`, `Dict`, `deque`, `heapq`, etc.) without masking your own definitions.
 - **Stratified, deterministic input generation**: Supports built-in generators (`gen_list`, `gen_linked_list`, `gen_binary_tree`, `gen_bst`, `gen_graph`, `gen_matrix`) across strata such as `random`, `sorted`, `reverse_sorted`, `repeated`, `degenerate`, and `adversarial`.
-- **Clean measurement hygiene**: Separates input generation, deep cloning (`clone_value`), `gc.collect()`, validation, `tracemalloc`, and `cProfile` from the timed execution window. Fresh `Solution()` instances and cloned arguments prevent input mutation or `self.*` state from leaking across samples.
+- **Clean measurement hygiene**: Separates input generation, deep cloning (`clone_value`), `gc.collect()`, validation, `tracemalloc`, `cProfile`, and opcode tracing from the timed execution window. Calibrated inner-batch repetition (`~1 ms` per sample) pre-builds fresh `Solution()` instances and cloned arguments outside the timed loop with GC disabled only inside the timed window.
+- **Bootstrap statistics & A/A noise calibration**: Resamples per-size timing distributions to surface scaling uncertainty, computes a bootstrap 95% confidence interval on the ratio of medians (`A / B`), and calibrates a live A/A noise floor so noisy cells do not trigger false winners.
+- **Supplementary Python opcode counting**: Runs a separate, deterministically verified `sys.settrace` (`f_trace_opcodes`) pass over solution-file frames across two agreeing runs to complement wall-clock measurements.
 - **Subprocess & hard-timeout isolation**: Runs benchmark phases inside isolated `python3 -m leetbench._worker` subprocesses with `os.killpg(..., SIGKILL)` cleanup on timeout so infinite loops never hang the CLI.
 - **Differential testing & interleaved comparisons**: Verifies equivalence (or custom `validate` / `compare_outputs` rules for problems with multiple valid outputs) before interleaving `A/B` and `B/A` timing rounds.
 
 ### What LeetBench Cannot Reliably Determine
-- **Empirical scaling is NOT a mathematical proof**: Fitting `O(1)`, `O(log N)`, `O(sqrt N)`, `O(N)`, `O(N log N)`, `O(N^2)`, or `O(N^3)` over finite sizes describes *observed* behavior on those sizes and strata only. When sizes are too narrow, noisy, or ambiguous, LeetBench explicitly reports `"inconclusive"` rather than guessing.
+- **Empirical scaling is NOT a mathematical proof**: Fitting `O(1)`, `O(log N)`, `O(sqrt N)`, `O(N)`, `O(N log N)`, `O(N^2)`, or `O(N^3)` over finite sizes describes *observed* behavior on those sizes and strata only. When sizes are too narrow, noisy, or bootstrap resampling fails to separate competing curves, LeetBench explicitly reports `"inconclusive"` rather than guessing.
+- **Python opcodes exclude C built-ins & C extensions**: Separate-pass opcode counting measures Python bytecode instructions executed inside solution-file frames only. Built-in/C operations such as `sum()`, `sorted()`, or `list.sort()` execute in C without emitting Python opcodes in solution frames; opcode counts are strictly supplementary and never override wall-clock scaling.
 - **`tracemalloc` is NOT total process RSS or LeetCode memory**: `tracemalloc` tracks **Python-level heap allocations** (current delta and peak traced bytes inside the call). It excludes the Python interpreter baseline, shared libraries, OS process RSS, and C-extension buffers not routed through Python's allocator, and cannot match LeetCode's online-judge memory numbers.
 - **Zero AST warnings does NOT mean optimal code**: Static AST checks (`list.pop(0)` in loops, slicing in loops, linear `in` checks, repeated sorting, copying, recursive slicing, loop allocations) are heuristic warnings only. Clean code can still have suboptimal algorithmic complexity.
-- **Sub-microsecond timings on Apple Silicon**: On macOS `arm64`, `time.perf_counter_ns()` advances in ~41.67 ns (24 MHz counter) ticks. Tiny or overlapping-IQR differences (`< 500 ns` absolute difference, `< 5%` relative difference, or overlapping IQRs) are marked `"inconclusive"` rather than overstated as wins.
+- **Bootstrap 95% CI, A/A noise floor, and majority verdicts**: On macOS `arm64`, `time.perf_counter_ns()` advances in ~41.67 ns (24 MHz counter) ticks. Even with calibrated inner batching, two implementations only produce a winner at a `(size, stratum)` cell when the bootstrap 95% CI on `A / B` excludes `1.0x` and the relative effect exceeds the measured A/A noise floor. Overall `overall_winner` further requires a non-split majority of meaningful cells and an overall geometric-mean speedup exceeding the A/A noise floor; otherwise the verdict stays `"inconclusive"`.
 - **Local hardware != LeetCode judge**: Your Apple Silicon CPU, Python version, thermal state, and background load differ from LeetCode's judge containers.
 
 ---
 
 ## 2. Installation on macOS (Apple Silicon)
 
-LeetBench requires **Python >= 3.11** and has **zero runtime third-party dependencies** (`pytest >= 8.0` is an optional dev dependency).
+LeetBench requires **Python >= 3.10** and has **zero runtime third-party dependencies** (`pytest >= 8.0` is an optional dev dependency).
 
 ```bash
 cd /Users/tanishkbansode/projects/cp-bench
@@ -36,7 +39,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 
 # Install LeetBench in editable mode
-python3 -m pip install --no-build-isolation -e .
+python3 -m pip install -e .
 
 # Verify CLI installation
 leetbench --help
@@ -45,23 +48,38 @@ leetbench --help
 To install with `pytest` for running the test suite:
 
 ```bash
-python3 -m pip install --no-build-isolation -e ".[dev]"
+python3 -m pip install -e ".[dev]"
 python3 -m pytest -v
 ```
+
+> **Note:** Passing `--no-build-isolation` to `pip install` is optional (useful in offline or air-gapped environments) and requires `setuptools >= 68.0` to already be installed in your Python environment.
 
 ---
 
 ## 3. CLI Usage
 
+### `leetbench init`
+Scaffold a ready-to-edit `config.py` and sample `solution.py` template in the current directory (or target `directory`):
+
+```bash
+leetbench init [directory] [--force] [--solution-name solution.py] [--no-color]
+```
+
+Options:
+- `directory`: Target directory to scaffold into (defaults to `.`).
+- `--solution-name NAME`: Filename for the generated sample solution (default: `solution.py`).
+- `--force`: Overwrite existing `config.py` / solution files (otherwise existing files are preserved, and exiting with code `2` if all targets already exist).
+- `--no-color`: Disable ANSI color styling.
+
 ### `leetbench run`
 Benchmark a single `Solution` implementation:
 
 ```bash
-leetbench run <solution.py> --config <config.py> [OPTIONS]
+leetbench run <solution.py> [--config <config.py>] [OPTIONS]
 ```
 
 Options:
-- `--config PATH` *(required)*: Path to the benchmark `config.py`.
+- `--config PATH` *(optional)*: Path to the benchmark `config.py`. When omitted, LeetBench automatically discovers `config.py` near the solution file(s) or current working directory (walking up to the repository root).
 - `--method NAME`: Explicit `Solution` method name (required if `Solution` defines multiple public methods).
 - `--samples INT`: Timed samples per `(size, stratum)` (default: `15`, must be `>= 1`).
 - `--warmup INT`: Untimed warmup iterations per `(size, stratum)` (default: `3`, must be `>= 0`).
@@ -69,14 +87,17 @@ Options:
 - `--timeout FLOAT`: Hard timeout in seconds per isolated worker (default: `10.0`, must be `> 0`).
 - `--strata STRATA`: Comma-separated stratum names (e.g., `random,sorted,degenerate`).
 - `--no-profile`: Disable `cProfile` hotspot collection.
+- `--no-color`: Disable ANSI color styling in terminal reports (also respected automatically when `NO_COLOR` is set or output is not a TTY).
 - `--json`: Print the structured JSON report to `stdout` instead of the 5-section text report.
 - `--json-out PATH`: Write the structured JSON report to `PATH` (still prints the text report to `stdout` unless `--json` is also set).
+
+> **Live progress output:** During subprocess execution, LeetBench emits live step-by-step progress to `stderr`, keeping `stdout` and `--json` output completely clean for piping.
 
 ### `leetbench compare`
 Differentially test and benchmark two `Solution` implementations head-to-head:
 
 ```bash
-leetbench compare <solution_a.py> <solution_b.py> --config <config.py> [OPTIONS]
+leetbench compare <solution_a.py> <solution_b.py> [--config <config.py>] [OPTIONS]
 ```
 
 Options include all `run` options plus:
@@ -89,8 +110,8 @@ Options include all `run` options plus:
 |---:|---|
 | `0` | Completed cleanly (including when scaling or comparison winner is `"inconclusive"`). |
 | `1` | Unexpected internal error. |
-| `2` | Invalid CLI arguments, missing files, or invalid numeric flags (`--samples < 1`, `--warmup < 0`, `--timeout <= 0`). |
-| `3` | `ConfigValidationError` (missing/invalid `SIZES`, bad `generate`, arity mismatch, non-tuple return). |
+| `2` | Invalid CLI arguments, missing files, missing auto-discovered `config.py`, `init` refusal without `--force`, or invalid numeric flags (`--samples < 1`, `--warmup < 0`, `--timeout <= 0`). |
+| `3` | `ConfigValidationError` (invalid `SIZES`, bad `generate`, arity mismatch, non-tuple return). |
 | `4` | `SolutionDiscoveryError` (missing `Solution`, ambiguous methods without `--method`, missing requested method). |
 | `5` | `DifferentialMismatchError` (`solution_a` and `solution_b` disagree, or `validate` failed). |
 | `6` | `BenchmarkTimeoutError` (isolated worker killed after `--timeout`). |
@@ -103,8 +124,8 @@ Options include all `run` options plus:
 ### `config.py` Contract
 A benchmark configuration file is a standard Python module exporting:
 
-- `SIZES` *(required)*: Non-empty `list` or `tuple` of unique, strictly positive `int`s (e.g., `[250, 500, 1000, 2000]`). For reliable complexity fitting, include at least 4 sizes spanning a `>= 4x` dynamic range.
 - `generate` *(required)*: Callable taking either `(n, rng)` or `(n, rng, stratum)` and returning a **`tuple` of positional arguments** matching your `Solution` method signature (for single-argument methods, return `(arg,)` with a trailing comma!).
+- `SIZES` *(optional)*: Non-empty `list` or `tuple` of unique, strictly positive `int`s (e.g., `[250, 500, 1000, 2000, 4000]`). When omitted (or `None`), LeetBench uses an adaptive geometric ladder (`[25, 65, 160, 400, 1000, 2500, 6400, 16000]`) with a safe per-size time budget so slower algorithms stop cleanly without timing out. Explicit `SIZES` always overrides the adaptive ladder. For reliable complexity fitting, include at least 4 sizes spanning a `>= 4x` dynamic range.
 - `STRATA` *(optional)*: Non-empty `list`/`tuple` of stratum names. Defaults to `("random", "sorted", "reverse_sorted", "repeated", "degenerate", "adversarial")` when `generate` takes 3 arguments, or `["default"]` when `generate` takes 2 arguments.
 - `INPUT_TYPE` *(optional)*: Descriptive string shown in reports and JSON output (e.g., `"sorted_list_and_target"`).
 - `validate(inputs, output)` or `validate(orig_inputs, output, final_inputs)` *(optional)*:
@@ -171,19 +192,21 @@ print(format_compare_report(cmp_res))
 You can also use standalone helpers directly:
 - `load_solution(path, method=None) -> LoadedSolution`
 - `load_config(path, strata=None) -> LoadedConfig`
+- `discover_config(solution_paths, start_dir=None) -> Path`
 - `validate_generator_compatibility(solution_info, config, seed=42) -> None`
-- `fit_complexity(points, stratum="default", iqrs_ns=None) -> ScalingResult`
+- `fit_complexity(points, stratum="default", iqrs_ns=None, raw_samples_ns=None) -> ScalingResult`
+- `fit_opcode_scaling(points, stratum="default") -> ScalingResult`
 - `analyze_ast(file_path) -> list[DiagnosticWarning]`
 
 ---
 
 ## 6. Interpreting the 5-Section Report & JSON Schema
 
-Both `leetbench run` and `leetbench compare` produce a human-readable report with **5 fixed numbered sections**:
+Both `leetbench run` and `leetbench compare` produce a human-readable report with **5 fixed numbered sections** (styled with ANSI colors when writing to an interactive TTY unless `--no-color` or `NO_COLOR` is set):
 
-1. **`1. Overview`**: Solution signatures, file paths, sizes, strata, sampling/timeout settings, and validation or differential correctness summary.
-2. **`2. Performance measurements`**: Per-`(size, stratum)` timing statistics (`median`, `IQR`, `[q25..q75]`, `min`, `p95`, `max`), `tracemalloc` current/peak allocations (with explicit disclaimer that it is Python traced heap allocations, not process RSS or LeetCode memory), and head-to-head speedup + statistical significance (`faster`, `statistically_meaningful`).
-3. **`3. Scaling analysis`**: Empirical classification (`O(1)`..`O(N^3)` or `inconclusive`), `R²`, `NRMSE`, `BIC`, underlying `(N, median)` data points, inconclusive reasons when applicable, and the explicit non-proof disclaimer.
+1. **`1. Overview`**: Solution signatures, file paths, sizes (explicit or adaptive ladder), strata, sampling/timeout settings, measured A/A noise floor (for comparisons), and validation or differential correctness summary.
+2. **`2. Performance measurements`**: Per-`(size, stratum)` timing statistics (`median`, `IQR`, `[q25..q75]`, `min`, `p95`, `max`, `inner_reps`), `tracemalloc` current/peak allocations (with explicit disclaimer that it is Python traced heap allocations, not process RSS or LeetCode memory), supplementary Python opcode counts (when within budget, with the C built-in/extension caveat), and head-to-head ratio `A/B`, 95% bootstrap CI, A/A floor, and plain-English verdict.
+3. **`3. Scaling analysis`**: Empirical classification (`O(1)`..`O(N^3)` or `inconclusive`), `R²`, `NRMSE`, `BIC`, bootstrap support (`bootstrap_support` / `bootstrap_distribution`), underlying `(N, median)` data points, inconclusive reasons when applicable, and the explicit non-proof disclaimer.
 4. **`4. Code diagnostics`**: Static AST warnings (`LOOP_POP_ZERO`, `LOOP_SLICE`, `LOOP_LINEAR_MEMBERSHIP`, `LOOP_REPEATED_SORT`, `LOOP_COPY`, `RECURSIVE_SLICE`, `LOOP_ALLOCATION`), the non-optimality disclaimer, and top `cProfile` hotspots (when profiling is enabled).
 5. **`5. Conclusions`**: Plain-language summary paired with technical findings.
 
@@ -191,8 +214,8 @@ Both `leetbench run` and `leetbench compare` produce a human-readable report wit
 Top-level keys:
 - `schema_version`: `"1.0"`
 - `report_type`: `"run"` or `"compare"`
-- For `"run"`: `solution`, `config`, `validation_passed`, `cases_validated`, `measurements`, `scaling`, `diagnostics`, `diagnostics_note`, `profile`, `conclusions`.
-- For `"compare"`: `solution_a`, `solution_b`, `config`, `differential`, `comparisons`, `scaling_a`, `scaling_b`, `diagnostics_a`, `diagnostics_b`, `diagnostics_note`, `profile_a`, `profile_b`, `overall_winner`, `overall_speedup`, `conclusions`.
+- For `"run"`: `solution`, `config`, `validation_passed`, `cases_validated`, `measurements`, `scaling`, `diagnostics`, `diagnostics_note`, `profile`, `conclusions`, `opcode_scaling`, `opcode_note`.
+- For `"compare"`: `solution_a`, `solution_b`, `config`, `differential`, `comparisons`, `scaling_a`, `scaling_b`, `diagnostics_a`, `diagnostics_b`, `diagnostics_note`, `profile_a`, `profile_b`, `overall_winner`, `overall_speedup`, `conclusions`, `aa_noise_floor`, `opcode_scaling_a`, `opcode_scaling_b`, `opcode_note`.
 
 ---
 

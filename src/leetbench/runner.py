@@ -3,14 +3,23 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
-from typing import Any, Final, Sequence
+from typing import Any, Callable, Final, Sequence
 
-from leetbench.analysis import DIAGNOSTICS_NOTE, analyze_ast, fit_complexity
+from leetbench.analysis import (
+    DIAGNOSTICS_NOTE,
+    OPCODE_NOTE,
+    analyze_ast,
+    fit_complexity,
+    fit_opcode_scaling,
+)
 from leetbench.discovery import (
     load_config,
     load_solution,
@@ -27,6 +36,7 @@ from leetbench.models import (
     DifferentialMismatchError,
     LeetBenchError,
     MemoryStats,
+    OpcodeStats,
     ProfileHotspot,
     ProfileResult,
     RunResult,
@@ -43,6 +53,11 @@ MEMORY_NOTE: Final[str] = (
 
 _DEFAULT_CASES_PER_STRATUM: Final[int] = 3
 _SRC_ROOT: Final[str] = str(Path(__file__).resolve().parent.parent)
+
+
+def _emit_progress(progress: Callable[[str], None] | None, msg: str) -> None:
+    if progress is not None:
+        progress(msg)
 
 
 def _validate_run_params(
@@ -80,7 +95,9 @@ def _linear_percentile(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
-def _compute_timing_stats(raw_ns: Sequence[float]) -> TimingStats:
+def _compute_timing_stats(
+    raw_ns: Sequence[float], *, inner_reps: int = 1
+) -> TimingStats:
     vals = [float(x) for x in raw_ns]
     if not vals:
         raise ValueError("Cannot compute TimingStats from empty samples")
@@ -99,6 +116,43 @@ def _compute_timing_stats(raw_ns: Sequence[float]) -> TimingStats:
         max_ns=sorted_vals[-1],
         p95_ns=p95,
         raw_ns=vals,
+        inner_reps=max(1, int(inner_reps)),
+    )
+
+
+def _bootstrap_ratio_ci(
+    raw_a: Sequence[float],
+    raw_b: Sequence[float],
+    *,
+    iterations: int = 1000,
+    seed: int = 42,
+) -> tuple[float | None, float | None]:
+    if len(raw_a) < 5 or len(raw_b) < 5 or iterations < 1:
+        return (None, None)
+    vals_a = [float(x) for x in raw_a]
+    vals_b = [float(x) for x in raw_b]
+    rng = random.Random(seed)
+    ratios: list[float] = []
+    n_a = len(vals_a)
+    n_b = len(vals_b)
+    if n_a == n_b:
+        idx_range = range(n_a)
+        for _ in range(iterations):
+            idxs = rng.choices(idx_range, k=n_a)
+            med_a = float(statistics.median([vals_a[i] for i in idxs]))
+            med_b = float(statistics.median([vals_b[i] for i in idxs]))
+            ratios.append(med_a / max(med_b, 1e-12))
+    else:
+        for _ in range(iterations):
+            boot_a = rng.choices(vals_a, k=n_a)
+            boot_b = rng.choices(vals_b, k=n_b)
+            med_a = float(statistics.median(boot_a))
+            med_b = float(statistics.median(boot_b))
+            ratios.append(med_a / max(med_b, 1e-12))
+    ratios.sort()
+    return (
+        _linear_percentile(ratios, 0.025),
+        _linear_percentile(ratios, 0.975),
     )
 
 
@@ -329,6 +383,155 @@ def _run_profiling_nonfatal(
         )
 
 
+def _run_opcodes_nonfatal(
+    *,
+    solution_path: str,
+    method: str | None,
+    config_path: str,
+    size: int,
+    stratum: str,
+    seed: int,
+    timeout: float,
+    median_ns: float,
+    work_dir: Path,
+    seq_id: int,
+    solution_label: str,
+) -> tuple[OpcodeStats, bool]:
+    max_opcode_ns = min(20_000_000.0, (timeout * 0.6 / 360.0) * 1e9)
+    if median_ns > max_opcode_ns:
+        return (
+            OpcodeStats(
+                measured=False,
+                opcodes=None,
+                agreed=False,
+                note="Skipped opcode pass: runtime exceeded safe settrace budget.",
+            ),
+            False,
+        )
+    try:
+        res = _invoke_worker(
+            {
+                "mode": "opcodes_single",
+                "solution_path": solution_path,
+                "method": method,
+                "config_path": config_path,
+                "size": size,
+                "stratum": stratum,
+                "seed": seed,
+                "solution_label": solution_label,
+            },
+            work_dir=work_dir,
+            seq_id=seq_id,
+            timeout=timeout,
+            default_label=solution_label,
+        )
+    except LeetBenchError:
+        return (
+            OpcodeStats(
+                measured=False,
+                opcodes=None,
+                agreed=False,
+                note="Skipped opcode pass: runtime exceeded safe settrace budget.",
+            ),
+            True,
+        )
+
+    agreed = bool(res.get("agreed", False))
+    run1 = res.get("run1_opcodes")
+    run2 = res.get("run2_opcodes")
+    raw_opcodes = res.get("opcodes")
+    opcodes = int(raw_opcodes) if (agreed and raw_opcodes is not None) else None
+    note = (
+        OPCODE_NOTE
+        if agreed
+        else "Opcode counts disagreed across two traced runs; omitted from scaling."
+    )
+    return (
+        OpcodeStats(
+            measured=True,
+            opcodes=opcodes,
+            run1_opcodes=int(run1) if run1 is not None else None,
+            run2_opcodes=int(run2) if run2 is not None else None,
+            agreed=agreed,
+            note=note,
+        ),
+        True,
+    )
+
+
+def _measure_aa_noise_floor(
+    *,
+    sol_a_path: str,
+    method_a: str,
+    config_path: str,
+    size: int,
+    stratum: str,
+    samples: int,
+    warmup: int,
+    seed: int,
+    timeout: float,
+    work_dir: Path,
+    seq_id: int,
+) -> float:
+    try:
+        aa_res = _invoke_worker(
+            {
+                "mode": "compare_pair",
+                "solution_a_path": sol_a_path,
+                "solution_b_path": sol_a_path,
+                "method_a": method_a,
+                "method_b": method_a,
+                "config_path": config_path,
+                "size": size,
+                "stratum": stratum,
+                "samples": max(samples, 10),
+                "warmup": warmup,
+                "seed": seed + 1009,
+            },
+            work_dir=work_dir,
+            seq_id=seq_id,
+            timeout=float(timeout),
+            default_label="solution_a",
+        )
+        raw_aa1 = [float(x) for x in aa_res["raw_a_ns"]]
+        raw_aa2 = [float(x) for x in aa_res["raw_b_ns"]]
+        if not raw_aa1 or not raw_aa2:
+            return 0.05
+        med_aa1 = float(statistics.median(raw_aa1))
+        med_aa2 = float(statistics.median(raw_aa2))
+        aa_ratio = med_aa1 / max(med_aa2, 1e-12)
+        aa_ci_low, aa_ci_high = _bootstrap_ratio_ci(
+            raw_aa1, raw_aa2, seed=seed + 1009
+        )
+        obs_dev = abs(aa_ratio - 1.0)
+        if aa_ci_low is not None and aa_ci_high is not None:
+            ci_dev = max(abs(1.0 - aa_ci_low), abs(aa_ci_high - 1.0))
+        else:
+            ci_dev = 0.0
+        floor = max(0.05, obs_dev, ci_dev)
+        return floor if math.isfinite(floor) else 0.05
+    except Exception:
+        return 0.05
+
+
+def _exceeded_adaptive_budget(
+    *,
+    worker_elapsed: float,
+    max_med: float,
+    samples: int,
+    warmup: int,
+    timeout: float,
+) -> bool:
+    per_call_budget_ns = 25_000_000.0
+    per_size_worker_budget_s = min(0.75, float(timeout) * 0.25)
+    est_compute_s = (samples + warmup) * max_med / 1e9
+    return (
+        worker_elapsed > per_size_worker_budget_s
+        or max_med > per_call_budget_ns
+        or est_compute_s > float(timeout) * 0.05
+    )
+
+
 def _build_comparison_entry(
     *,
     size: int,
@@ -337,65 +540,62 @@ def _build_comparison_entry(
     stats_b: TimingStats,
     memory_a: MemoryStats,
     memory_b: MemoryStats,
+    noise_floor: float | None = None,
+    bootstrap_seed: int = 42,
+    opcodes_a: OpcodeStats | None = None,
+    opcodes_b: OpcodeStats | None = None,
 ) -> ComparisonEntry:
     med_a = stats_a.median_ns
     med_b = stats_b.median_ns
-    speedup_a_over_b = med_b / max(med_a, 1e-9)
-
-    abs_diff = abs(med_a - med_b)
-    min_med = min(med_a, med_b)
-    if min_med > 0.0:
-        rel_diff = abs_diff / min_med
-    else:
-        rel_diff = 0.0 if abs_diff == 0.0 else float("inf")
-
-    iqrs_overlap = min(stats_a.q75_ns, stats_b.q75_ns) >= max(
-        stats_a.q25_ns, stats_b.q25_ns
+    ratio_a_over_b = med_a / max(med_b, 1e-12)
+    speedup_a_over_b = med_b / max(med_a, 1e-12)
+    ci_low, ci_high = _bootstrap_ratio_ci(
+        stats_a.raw_ns, stats_b.raw_ns, seed=bootstrap_seed
     )
+    eff_floor = noise_floor if noise_floor is not None else 0.05
+    rel_effect = (max(med_a, med_b) / max(min(med_a, med_b), 1e-12)) - 1.0
 
-    if abs_diff < 500.0:
+    if (
+        stats_a.inner_reps == 1
+        and stats_b.inner_reps == 1
+        and abs(med_a - med_b) < 85.0
+    ):
+        faster = "inconclusive"
+        meaningful = False
+        note = "Difference is within unbatched timer tick resolution (< 85 ns)."
+    elif ci_low is None or ci_high is None:
+        faster = "inconclusive"
+        meaningful = False
+        note = "Insufficient samples (n < 5) for bootstrap 95% CI."
+    elif ci_low <= 1.0 <= ci_high:
         faster = "inconclusive"
         meaningful = False
         note = (
-            f"Difference ({abs_diff:.1f} ns) is below the 500 ns sub-microsecond "
-            "timer-quantization noise floor."
+            f"95% bootstrap CI on A/B [{ci_low:.3f}x..{ci_high:.3f}x] includes 1.0x."
         )
-    elif rel_diff < 0.05:
+    elif rel_effect <= eff_floor:
         faster = "inconclusive"
         meaningful = False
         note = (
-            f"Relative median difference ({rel_diff * 100:.1f}%) is under 5%; "
-            "treated as statistically inconclusive."
+            f"Relative effect ({rel_effect * 100:.1f}%) does not exceed "
+            f"measured A/A noise floor ({eff_floor * 100:.1f}%)."
         )
-    elif iqrs_overlap:
-        faster = "inconclusive"
-        meaningful = False
+    elif ci_high < 1.0:
+        faster = "A"
+        meaningful = True
         note = (
-            "Interquartile ranges (Q25..Q75) of A and B overlap; "
-            "difference is within run-to-run variability."
-        )
-    elif abs_diff < 1000.0 and rel_diff < 0.15:
-        faster = "inconclusive"
-        meaningful = False
-        note = (
-            f"Sub-microsecond difference ({abs_diff:.1f} ns, {rel_diff * 100:.1f}%) "
-            "does not meet the >= 15% threshold."
+            f"Solution A is {speedup_a_over_b:.2f}x faster "
+            f"(95% CI [{ci_low:.3f}x..{ci_high:.3f}x] excludes 1.0x; "
+            f"effect {rel_effect * 100:.1f}% > {eff_floor * 100:.1f}% A/A floor)."
         )
     else:
+        faster = "B"
         meaningful = True
-        if med_a < med_b:
-            faster = "A"
-            note = (
-                f"Solution A is {speedup_a_over_b:.2f}x faster "
-                f"(non-overlapping IQRs, {rel_diff * 100:.1f}% difference)."
-            )
-        else:
-            faster = "B"
-            b_over_a = med_a / max(med_b, 1e-9)
-            note = (
-                f"Solution B is {b_over_a:.2f}x faster "
-                f"(non-overlapping IQRs, {rel_diff * 100:.1f}% difference)."
-            )
+        note = (
+            f"Solution B is {ratio_a_over_b:.2f}x faster "
+            f"(95% CI [{ci_low:.3f}x..{ci_high:.3f}x] excludes 1.0x; "
+            f"effect {rel_effect * 100:.1f}% > {eff_floor * 100:.1f}% A/A floor)."
+        )
 
     return ComparisonEntry(
         size=size,
@@ -408,7 +608,52 @@ def _build_comparison_entry(
         faster=faster,
         statistically_meaningful=meaningful,
         note=note,
+        ratio_a_over_b=ratio_a_over_b,
+        ci_low_a_over_b=ci_low,
+        ci_high_a_over_b=ci_high,
+        noise_floor=eff_floor,
+        opcodes_a=opcodes_a,
+        opcodes_b=opcodes_b,
     )
+
+
+def _compute_overall_verdict(
+    comparisons: Sequence[ComparisonEntry],
+    noise_floor: float,
+) -> tuple[str, float | None]:
+    total = len(comparisons)
+    if total == 0:
+        return ("inconclusive", None)
+
+    wins_a = sum(
+        1 for c in comparisons if c.statistically_meaningful and c.faster == "A"
+    )
+    wins_b = sum(
+        1 for c in comparisons if c.statistically_meaningful and c.faster == "B"
+    )
+    min_majority = 1 if total == 1 else max(2, (total + 1) // 2)
+
+    if wins_a > 0 and wins_b > 0:
+        if (wins_a + wins_b) >= min_majority:
+            return ("mixed", None)
+        return ("inconclusive", None)
+
+    geomean_a_over_b = math.exp(
+        sum(math.log(max(c.speedup_a_over_b, 1e-12)) for c in comparisons) / total
+    )
+
+    if wins_a >= min_majority and wins_b == 0:
+        if geomean_a_over_b > (1.0 + noise_floor):
+            return ("A", geomean_a_over_b)
+        return ("inconclusive", None)
+
+    if wins_b >= min_majority and wins_a == 0:
+        inv = 1.0 / max(geomean_a_over_b, 1e-12)
+        if inv > (1.0 + noise_floor):
+            return ("B", geomean_a_over_b)
+        return ("inconclusive", None)
+
+    return ("inconclusive", None)
 
 
 def _generate_run_conclusions(result: RunResult) -> list[str]:
@@ -527,7 +772,7 @@ def _generate_compare_conclusions(result: CompareResult) -> list[str]:
     else:
         conclusions.append(
             f"Overall comparison is statistically inconclusive across {len(result.comparisons)} "
-            "size/stratum pairs (differences fell below noise thresholds or IQRs overlapped)."
+            "size/stratum pairs (differences fell below the A/A noise floor or 95% bootstrap CIs included 1.0x)."
         )
 
     primary_stratum = result.config.strata[0] if result.config.strata else "default"
@@ -559,25 +804,31 @@ def run_benchmark(
     timeout: float = 10.0,
     strata: Sequence[str] | None = None,
     profile: bool = True,
+    progress: Callable[[str], None] | None = None,
 ) -> RunResult:
     """Run correctness validation, timing, memory, scaling, AST diagnostics, and profiling."""
     _validate_run_params(samples=samples, warmup=warmup, seed=seed, timeout=timeout)
 
+    _emit_progress(progress, "Validating solution and config...")
     sol = load_solution(solution_path, method=method)
     config = load_config(config_path, strata=strata)
     validate_generator_compatibility(sol.info, config, seed=seed)
 
     measurements: list[SizeMeasurement] = []
     cases_validated = 0
-    validation_passed: bool | None = None
+    validation_passed: bool | None = True if config.has_validate else None
 
     with tempfile.TemporaryDirectory(prefix="leetbench_run_") as tmp_dir_str:
         work_dir = Path(tmp_dir_str)
         seq_id = 0
 
-        if config.has_validate:
+        if config.sizes_explicit and config.has_validate:
             for stratum in config.strata:
                 for size in config.sizes:
+                    _emit_progress(
+                        progress,
+                        f"Validating correctness (size={size}, stratum={stratum})...",
+                    )
                     seq_id += 1
                     res = _invoke_worker(
                         {
@@ -597,11 +848,42 @@ def run_benchmark(
                         default_label="solution",
                     )
                     cases_validated += int(res.get("cases_validated", 0))
-            validation_passed = True
 
+        ordered_sizes = list(config.sizes) if config.sizes_explicit else sorted(config.sizes)
         for stratum in config.strata:
-            for size in config.sizes:
+            completed_in_stratum = 0
+            for size in ordered_sizes:
+                if (not config.sizes_explicit) and config.has_validate:
+                    _emit_progress(
+                        progress,
+                        f"Validating correctness (size={size}, stratum={stratum})...",
+                    )
+                    seq_id += 1
+                    val_res = _invoke_worker(
+                        {
+                            "mode": "validate_single",
+                            "solution_path": sol.info.file_path,
+                            "method": sol.info.method_name,
+                            "config_path": config.file_path,
+                            "size": size,
+                            "stratum": stratum,
+                            "seed": seed,
+                            "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
+                            "solution_label": "solution",
+                        },
+                        work_dir=work_dir,
+                        seq_id=seq_id,
+                        timeout=float(timeout),
+                        default_label="solution",
+                    )
+                    cases_validated += int(val_res.get("cases_validated", 0))
+
+                _emit_progress(
+                    progress,
+                    f"Measuring runtime & memory (size={size}, stratum={stratum})...",
+                )
                 seq_id += 1
+                t_start = time.monotonic()
                 res = _invoke_worker(
                     {
                         "mode": "measure_single",
@@ -620,30 +902,91 @@ def run_benchmark(
                     timeout=float(timeout),
                     default_label="solution",
                 )
-                timing = _compute_timing_stats(res["raw_ns"])
+                worker_elapsed = time.monotonic() - t_start
+                timing = _compute_timing_stats(
+                    res["raw_ns"],
+                    inner_reps=int(res.get("inner_reps", 1)),
+                )
                 memory = MemoryStats(
                     measured=True,
                     current_bytes=int(res["current_bytes"]),
                     peak_bytes=int(res["peak_bytes"]),
                     note=MEMORY_NOTE,
                 )
+
+                seq_id += 1
+                op_stats, ran_opcodes = _run_opcodes_nonfatal(
+                    solution_path=sol.info.file_path,
+                    method=sol.info.method_name,
+                    config_path=config.file_path,
+                    size=size,
+                    stratum=stratum,
+                    seed=seed,
+                    timeout=float(timeout),
+                    median_ns=timing.median_ns,
+                    work_dir=work_dir,
+                    seq_id=seq_id,
+                    solution_label="solution",
+                )
+                if ran_opcodes:
+                    _emit_progress(
+                        progress,
+                        f"Counted Python opcodes (size={size}, stratum={stratum})",
+                    )
+                else:
+                    seq_id -= 1
+
                 measurements.append(
                     SizeMeasurement(
                         size=size,
                         stratum=stratum,
                         timing=timing,
                         memory=memory,
+                        opcodes=op_stats,
                     )
                 )
+                completed_in_stratum += 1
+
+                if (
+                    not config.sizes_explicit
+                    and completed_in_stratum >= 1
+                    and _exceeded_adaptive_budget(
+                        worker_elapsed=worker_elapsed,
+                        max_med=timing.median_ns,
+                        samples=samples,
+                        warmup=warmup,
+                        timeout=float(timeout),
+                    )
+                ):
+                    _emit_progress(
+                        progress,
+                        f"Stopping adaptive ladder after size={size} (stratum={stratum}) within budget",
+                    )
+                    break
+
+        measured_sizes = (
+            sorted({m.size for m in measurements})
+            if measurements
+            else list(config.sizes)
+        )
 
         if profile:
+            prof_stratum = config.strata[0]
+            stratum0_sizes = [
+                m.size for m in measurements if m.stratum == prof_stratum
+            ]
+            prof_size = max(stratum0_sizes) if stratum0_sizes else measured_sizes[-1]
+            _emit_progress(
+                progress,
+                f"Profiling hotspots (size={prof_size}, stratum={prof_stratum})...",
+            )
             seq_id += 1
             profile_result = _run_profiling_nonfatal(
                 solution_path=sol.info.file_path,
                 method=sol.info.method_name,
                 config_path=config.file_path,
-                size=config.sizes[-1],
-                stratum=config.strata[0],
+                size=prof_size,
+                stratum=prof_stratum,
                 seed=seed,
                 timeout=float(timeout),
                 work_dir=work_dir,
@@ -655,18 +998,42 @@ def run_benchmark(
                 enabled=False, size=None, stratum=None
             )
 
+    _emit_progress(progress, "Analyzing scaling and AST diagnostics...")
     scaling: list[ScalingResult] = []
+    opcode_scaling: list[ScalingResult] = []
     for stratum in config.strata:
         stratum_rows = [m for m in measurements if m.stratum == stratum]
         pts = [(m.size, m.timing.median_ns) for m in stratum_rows]
         iqrs = [m.timing.iqr_ns for m in stratum_rows]
-        scaling.append(fit_complexity(pts, stratum=stratum, iqrs_ns=iqrs))
+        raw_seqs = [m.timing.raw_ns for m in stratum_rows]
+        scaling.append(
+            fit_complexity(
+                pts,
+                stratum=stratum,
+                iqrs_ns=iqrs,
+                raw_samples_ns=raw_seqs,
+                bootstrap_seed=seed,
+            )
+        )
+        op_pts = [
+            (m.size, m.opcodes.opcodes)
+            for m in stratum_rows
+            if m.opcodes is not None
+            and m.opcodes.measured
+            and m.opcodes.agreed
+            and m.opcodes.opcodes is not None
+        ]
+        if len(op_pts) >= 4:
+            min_op_n = min(n for n, _ in op_pts)
+            max_op_n = max(n for n, _ in op_pts)
+            if min_op_n > 0 and (max_op_n / min_op_n) >= 4.0:
+                opcode_scaling.append(fit_opcode_scaling(op_pts, stratum=stratum))
 
     diagnostics = analyze_ast(sol.info.file_path)
 
     cfg_summary = ConfigSummary(
         file_path=config.file_path,
-        sizes=list(config.sizes),
+        sizes=measured_sizes,
         strata=list(config.strata),
         samples=samples,
         warmup=warmup,
@@ -675,6 +1042,7 @@ def run_benchmark(
         has_validate=config.has_validate,
         has_compare_outputs=config.has_compare_outputs,
         input_type=config.input_type,
+        sizes_explicit=config.sizes_explicit,
     )
 
     result = RunResult(
@@ -688,6 +1056,8 @@ def run_benchmark(
         diagnostics_note=DIAGNOSTICS_NOTE,
         profile=profile_result,
         conclusions=[],
+        opcode_scaling=opcode_scaling,
+        opcode_note=OPCODE_NOTE,
     )
     result.conclusions = _generate_run_conclusions(result)
     return result
@@ -707,6 +1077,7 @@ def compare_solutions(
     timeout: float = 10.0,
     strata: Sequence[str] | None = None,
     profile: bool = True,
+    progress: Callable[[str], None] | None = None,
 ) -> CompareResult:
     """Differential-test and benchmark two LeetCode solutions head-to-head."""
     _validate_run_params(samples=samples, warmup=warmup, seed=seed, timeout=timeout)
@@ -714,6 +1085,7 @@ def compare_solutions(
     eff_method_a = method_a if method_a is not None else method
     eff_method_b = method_b if method_b is not None else method
 
+    _emit_progress(progress, "Validating solutions and config...")
     sol_a = load_solution(solution_a_path, method=eff_method_a)
     sol_b = load_solution(solution_b_path, method=eff_method_b)
     config = load_config(config_path, strata=strata)
@@ -721,38 +1093,76 @@ def compare_solutions(
     validate_generator_compatibility(sol_b.info, config, seed=seed)
 
     cases_checked = 0
-    comparisons: list[ComparisonEntry] = []
+    measured_rows: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="leetbench_cmp_") as tmp_dir_str:
         work_dir = Path(tmp_dir_str)
         seq_id = 0
 
-        for stratum in config.strata:
-            for size in config.sizes:
-                seq_id += 1
-                diff_res = _invoke_worker(
-                    {
-                        "mode": "differential_pair",
-                        "solution_a_path": sol_a.info.file_path,
-                        "solution_b_path": sol_b.info.file_path,
-                        "method_a": sol_a.info.method_name,
-                        "method_b": sol_b.info.method_name,
-                        "config_path": config.file_path,
-                        "size": size,
-                        "stratum": stratum,
-                        "seed": seed,
-                        "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
-                    },
-                    work_dir=work_dir,
-                    seq_id=seq_id,
-                    timeout=float(timeout),
-                    default_label="solution_a",
-                )
-                cases_checked += int(diff_res.get("cases_checked", 0))
+        if config.sizes_explicit:
+            for stratum in config.strata:
+                for size in config.sizes:
+                    _emit_progress(
+                        progress,
+                        f"Differential check (size={size}, stratum={stratum})...",
+                    )
+                    seq_id += 1
+                    diff_res = _invoke_worker(
+                        {
+                            "mode": "differential_pair",
+                            "solution_a_path": sol_a.info.file_path,
+                            "solution_b_path": sol_b.info.file_path,
+                            "method_a": sol_a.info.method_name,
+                            "method_b": sol_b.info.method_name,
+                            "config_path": config.file_path,
+                            "size": size,
+                            "stratum": stratum,
+                            "seed": seed,
+                            "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
+                        },
+                        work_dir=work_dir,
+                        seq_id=seq_id,
+                        timeout=float(timeout),
+                        default_label="solution_a",
+                    )
+                    cases_checked += int(diff_res.get("cases_checked", 0))
 
+        ordered_sizes = list(config.sizes) if config.sizes_explicit else sorted(config.sizes)
         for stratum in config.strata:
-            for size in config.sizes:
+            completed_in_stratum = 0
+            for size in ordered_sizes:
+                if not config.sizes_explicit:
+                    _emit_progress(
+                        progress,
+                        f"Differential check (size={size}, stratum={stratum})...",
+                    )
+                    seq_id += 1
+                    diff_res = _invoke_worker(
+                        {
+                            "mode": "differential_pair",
+                            "solution_a_path": sol_a.info.file_path,
+                            "solution_b_path": sol_b.info.file_path,
+                            "method_a": sol_a.info.method_name,
+                            "method_b": sol_b.info.method_name,
+                            "config_path": config.file_path,
+                            "size": size,
+                            "stratum": stratum,
+                            "seed": seed,
+                            "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
+                        },
+                        work_dir=work_dir,
+                        seq_id=seq_id,
+                        timeout=float(timeout),
+                        default_label="solution_a",
+                    )
+                    cases_checked += int(diff_res.get("cases_checked", 0))
+
+                _emit_progress(
+                    progress,
+                    f"Measuring A/B pair (size={size}, stratum={stratum})...",
+                )
                 seq_id += 1
+                t_start = time.monotonic()
                 cmp_res = _invoke_worker(
                     {
                         "mode": "compare_pair",
@@ -772,8 +1182,15 @@ def compare_solutions(
                     timeout=float(timeout),
                     default_label="solution_a",
                 )
-                stats_a = _compute_timing_stats(cmp_res["raw_a_ns"])
-                stats_b = _compute_timing_stats(cmp_res["raw_b_ns"])
+                worker_elapsed = time.monotonic() - t_start
+                stats_a = _compute_timing_stats(
+                    cmp_res["raw_a_ns"],
+                    inner_reps=int(cmp_res.get("inner_reps_a", 1)),
+                )
+                stats_b = _compute_timing_stats(
+                    cmp_res["raw_b_ns"],
+                    inner_reps=int(cmp_res.get("inner_reps_b", 1)),
+                )
                 mem_a_raw = cmp_res["mem_a"]
                 mem_b_raw = cmp_res["mem_b"]
                 memory_a = MemoryStats(
@@ -788,20 +1205,121 @@ def compare_solutions(
                     peak_bytes=int(mem_b_raw["peak_bytes"]),
                     note=MEMORY_NOTE,
                 )
-                comparisons.append(
-                    _build_comparison_entry(
-                        size=size,
-                        stratum=stratum,
-                        stats_a=stats_a,
-                        stats_b=stats_b,
-                        memory_a=memory_a,
-                        memory_b=memory_b,
-                    )
+
+                seq_id += 1
+                op_a, ran_op_a = _run_opcodes_nonfatal(
+                    solution_path=sol_a.info.file_path,
+                    method=sol_a.info.method_name,
+                    config_path=config.file_path,
+                    size=size,
+                    stratum=stratum,
+                    seed=seed,
+                    timeout=float(timeout),
+                    median_ns=stats_a.median_ns,
+                    work_dir=work_dir,
+                    seq_id=seq_id,
+                    solution_label="solution_a",
                 )
+                if not ran_op_a:
+                    seq_id -= 1
+
+                seq_id += 1
+                op_b, ran_op_b = _run_opcodes_nonfatal(
+                    solution_path=sol_b.info.file_path,
+                    method=sol_b.info.method_name,
+                    config_path=config.file_path,
+                    size=size,
+                    stratum=stratum,
+                    seed=seed,
+                    timeout=float(timeout),
+                    median_ns=stats_b.median_ns,
+                    work_dir=work_dir,
+                    seq_id=seq_id,
+                    solution_label="solution_b",
+                )
+                if not ran_op_b:
+                    seq_id -= 1
+
+                if ran_op_a or ran_op_b:
+                    _emit_progress(
+                        progress,
+                        f"Counted Python opcodes (size={size}, stratum={stratum})",
+                    )
+
+                measured_rows.append(
+                    {
+                        "size": size,
+                        "stratum": stratum,
+                        "stats_a": stats_a,
+                        "stats_b": stats_b,
+                        "memory_a": memory_a,
+                        "memory_b": memory_b,
+                        "opcodes_a": op_a,
+                        "opcodes_b": op_b,
+                    }
+                )
+                completed_in_stratum += 1
+
+                max_med = max(stats_a.median_ns, stats_b.median_ns)
+                if (
+                    not config.sizes_explicit
+                    and completed_in_stratum >= 1
+                    and _exceeded_adaptive_budget(
+                        worker_elapsed=worker_elapsed,
+                        max_med=max_med,
+                        samples=samples,
+                        warmup=warmup,
+                        timeout=float(timeout),
+                    )
+                ):
+                    _emit_progress(
+                        progress,
+                        f"Stopping adaptive ladder after size={size} (stratum={stratum}) within budget",
+                    )
+                    break
+
+        measured_sizes = (
+            sorted({int(r["size"]) for r in measured_rows})
+            if measured_rows
+            else list(config.sizes)
+        )
+
+        aa_stratum = config.strata[0]
+        aa_stratum_sizes = sorted(
+            {int(r["size"]) for r in measured_rows if r["stratum"] == aa_stratum}
+        )
+        aa_pool = aa_stratum_sizes if aa_stratum_sizes else measured_sizes
+        aa_size = aa_pool[min(len(aa_pool) // 2, len(aa_pool) - 1)]
+
+        _emit_progress(
+            progress,
+            f"Measuring A/A noise floor (size={aa_size}, stratum={aa_stratum})...",
+        )
+        seq_id += 1
+        aa_noise_floor = _measure_aa_noise_floor(
+            sol_a_path=sol_a.info.file_path,
+            method_a=sol_a.info.method_name,
+            config_path=config.file_path,
+            size=aa_size,
+            stratum=aa_stratum,
+            samples=samples,
+            warmup=warmup,
+            seed=seed,
+            timeout=float(timeout),
+            work_dir=work_dir,
+            seq_id=seq_id,
+        )
 
         if profile:
-            prof_size = config.sizes[-1]
             prof_stratum = config.strata[0]
+            prof_sizes = [
+                int(r["size"]) for r in measured_rows if r["stratum"] == prof_stratum
+            ]
+            prof_size = max(prof_sizes) if prof_sizes else measured_sizes[-1]
+            _emit_progress(
+                progress,
+                f"Profiling hotspots (size={prof_size}, stratum={prof_stratum})...",
+            )
             seq_id += 1
             profile_a = _run_profiling_nonfatal(
                 solution_path=sol_a.info.file_path,
@@ -836,42 +1354,88 @@ def compare_solutions(
                 enabled=False, size=None, stratum=None
             )
 
+    _emit_progress(progress, "Computing bootstrap verdicts, scaling, and AST diagnostics...")
+    comparisons: list[ComparisonEntry] = [
+        _build_comparison_entry(
+            size=int(row["size"]),
+            stratum=str(row["stratum"]),
+            stats_a=row["stats_a"],
+            stats_b=row["stats_b"],
+            memory_a=row["memory_a"],
+            memory_b=row["memory_b"],
+            noise_floor=aa_noise_floor,
+            bootstrap_seed=seed + idx,
+            opcodes_a=row["opcodes_a"],
+            opcodes_b=row["opcodes_b"],
+        )
+        for idx, row in enumerate(measured_rows)
+    ]
+
+    overall_winner, overall_speedup = _compute_overall_verdict(
+        comparisons, aa_noise_floor
+    )
+
     scaling_a: list[ScalingResult] = []
     scaling_b: list[ScalingResult] = []
+    opcode_scaling_a: list[ScalingResult] = []
+    opcode_scaling_b: list[ScalingResult] = []
     for stratum in config.strata:
         rows = [c for c in comparisons if c.stratum == stratum]
         pts_a = [(c.size, c.stats_a.median_ns) for c in rows]
         iqrs_a = [c.stats_a.iqr_ns for c in rows]
+        raw_a = [c.stats_a.raw_ns for c in rows]
         pts_b = [(c.size, c.stats_b.median_ns) for c in rows]
         iqrs_b = [c.stats_b.iqr_ns for c in rows]
-        scaling_a.append(fit_complexity(pts_a, stratum=stratum, iqrs_ns=iqrs_a))
-        scaling_b.append(fit_complexity(pts_b, stratum=stratum, iqrs_ns=iqrs_b))
+        raw_b = [c.stats_b.raw_ns for c in rows]
+        scaling_a.append(
+            fit_complexity(
+                pts_a,
+                stratum=stratum,
+                iqrs_ns=iqrs_a,
+                raw_samples_ns=raw_a,
+                bootstrap_seed=seed,
+            )
+        )
+        scaling_b.append(
+            fit_complexity(
+                pts_b,
+                stratum=stratum,
+                iqrs_ns=iqrs_b,
+                raw_samples_ns=raw_b,
+                bootstrap_seed=seed,
+            )
+        )
+
+        op_pts_a = [
+            (c.size, c.opcodes_a.opcodes)
+            for c in rows
+            if c.opcodes_a is not None
+            and c.opcodes_a.measured
+            and c.opcodes_a.agreed
+            and c.opcodes_a.opcodes is not None
+        ]
+        if len(op_pts_a) >= 4:
+            min_n_a = min(n for n, _ in op_pts_a)
+            max_n_a = max(n for n, _ in op_pts_a)
+            if min_n_a > 0 and (max_n_a / min_n_a) >= 4.0:
+                opcode_scaling_a.append(fit_opcode_scaling(op_pts_a, stratum=stratum))
+
+        op_pts_b = [
+            (c.size, c.opcodes_b.opcodes)
+            for c in rows
+            if c.opcodes_b is not None
+            and c.opcodes_b.measured
+            and c.opcodes_b.agreed
+            and c.opcodes_b.opcodes is not None
+        ]
+        if len(op_pts_b) >= 4:
+            min_n_b = min(n for n, _ in op_pts_b)
+            max_n_b = max(n for n, _ in op_pts_b)
+            if min_n_b > 0 and (max_n_b / min_n_b) >= 4.0:
+                opcode_scaling_b.append(fit_opcode_scaling(op_pts_b, stratum=stratum))
 
     diagnostics_a = analyze_ast(sol_a.info.file_path)
     diagnostics_b = analyze_ast(sol_b.info.file_path)
-
-    meaningful_sides = {
-        c.faster
-        for c in comparisons
-        if c.statistically_meaningful and c.faster in ("A", "B")
-    }
-    if not meaningful_sides:
-        overall_winner = "inconclusive"
-    elif meaningful_sides == {"A"}:
-        overall_winner = "A"
-    elif meaningful_sides == {"B"}:
-        overall_winner = "B"
-    else:
-        overall_winner = "mixed"
-
-    overall_speedup: float | None
-    if overall_winner in ("A", "B") and comparisons:
-        log_sum = sum(
-            math.log(max(c.speedup_a_over_b, 1e-12)) for c in comparisons
-        )
-        overall_speedup = math.exp(log_sum / len(comparisons))
-    else:
-        overall_speedup = None
 
     differential = DifferentialCheckResult(
         passed=True,
@@ -883,7 +1447,7 @@ def compare_solutions(
 
     cfg_summary = ConfigSummary(
         file_path=config.file_path,
-        sizes=list(config.sizes),
+        sizes=measured_sizes,
         strata=list(config.strata),
         samples=samples,
         warmup=warmup,
@@ -892,6 +1456,7 @@ def compare_solutions(
         has_validate=config.has_validate,
         has_compare_outputs=config.has_compare_outputs,
         input_type=config.input_type,
+        sizes_explicit=config.sizes_explicit,
     )
 
     result = CompareResult(
@@ -910,6 +1475,10 @@ def compare_solutions(
         overall_winner=overall_winner,
         overall_speedup=overall_speedup,
         conclusions=[],
+        aa_noise_floor=aa_noise_floor,
+        opcode_scaling_a=opcode_scaling_a,
+        opcode_scaling_b=opcode_scaling_b,
+        opcode_note=OPCODE_NOTE,
     )
     result.conclusions = _generate_compare_conclusions(result)
     return result

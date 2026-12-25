@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import math
 import subprocess
 import sys
@@ -8,13 +9,23 @@ from pathlib import Path
 
 import pytest
 
+from leetbench import _worker
+from leetbench.analysis import OPCODE_NOTE
+from leetbench.discovery import DEFAULT_ADAPTIVE_SIZES, load_solution
 from leetbench.models import (
     BenchmarkRuntimeError,
     BenchmarkTimeoutError,
     ConfigValidationError,
     DifferentialMismatchError,
+    MemoryStats,
+    TimingStats,
 )
-from leetbench.runner import compare_solutions, run_benchmark
+from leetbench.runner import (
+    _build_comparison_entry,
+    _compute_overall_verdict,
+    compare_solutions,
+    run_benchmark,
+)
 
 
 def _write_py(tmp_path: Path, name: str, code: str) -> Path:
@@ -161,6 +172,7 @@ def validate(inputs, output):
         profile=False,
     )
     assert res_list.validation_passed is True
+    assert all(m.timing.inner_reps > 1 for m in res_list.measurements)
 
     # 2. In-place linked list mutator + matrix mutator
     mut_ll_sol = _write_py(
@@ -444,6 +456,314 @@ def generate(n, rng):
     assert res.overall_winner == "inconclusive"
     assert res.overall_speedup is None
     assert all(not c.statistically_meaningful for c in res.comparisons)
+
+
+def test_regression_byte_identical_aa_comparison_inconclusive_and_floor(
+    tmp_path: Path,
+) -> None:
+    code = """
+class Solution:
+    def sumSquares(self, nums: list[int]) -> int:
+        total = 0
+        for x in nums:
+            total += x * x
+        return total
+"""
+    sol_a = _write_py(tmp_path, "aa_a.py", code)
+    sol_b = _write_py(tmp_path, "aa_b.py", code)
+    cfg = _write_py(
+        tmp_path,
+        "cfg_aa.py",
+        """
+from leetbench.generators import gen_list
+SIZES = [100, 400]
+STRATA = ["random"]
+def generate(n, rng, stratum):
+    return (gen_list(n, rng, stratum),)
+""",
+    )
+    res = compare_solutions(sol_a, sol_b, cfg, samples=8, warmup=2, profile=False)
+    assert res.overall_winner == "inconclusive"
+    assert res.overall_speedup is None
+    assert res.aa_noise_floor is not None
+    assert res.aa_noise_floor >= 0.05
+
+
+def test_regression_union_of_sides_overall_winner_stays_inconclusive() -> None:
+    mem = MemoryStats(measured=True, current_bytes=0, peak_bytes=0, note="tracemalloc")
+
+    def _stats(vals: list[float]) -> TimingStats:
+        s = sorted(vals)
+        mid = s[len(s) // 2]
+        return TimingStats(
+            samples=len(vals),
+            median_ns=mid,
+            iqr_ns=s[-1] - s[0],
+            q25_ns=s[1],
+            q75_ns=s[-2],
+            min_ns=s[0],
+            max_ns=s[-1],
+            p95_ns=s[-1],
+            raw_ns=list(vals),
+            inner_reps=10,
+        )
+
+    noisy_a_win = _build_comparison_entry(
+        size=100,
+        stratum="random",
+        stats_a=_stats([1000.0] * 10),
+        stats_b=_stats([1500.0] * 10),
+        memory_a=mem,
+        memory_b=mem,
+        noise_floor=0.05,
+        bootstrap_seed=42,
+    )
+    assert noisy_a_win.statistically_meaningful is True
+    assert noisy_a_win.faster == "A"
+
+    tied_cell = _build_comparison_entry(
+        size=400,
+        stratum="random",
+        stats_a=_stats([1000.0, 1020.0, 990.0, 1010.0, 1005.0, 995.0, 1015.0, 1002.0]),
+        stats_b=_stats([1005.0, 995.0, 1010.0, 1000.0, 998.0, 1012.0, 992.0, 1004.0]),
+        memory_a=mem,
+        memory_b=mem,
+        noise_floor=0.05,
+        bootstrap_seed=43,
+    )
+    assert tied_cell.statistically_meaningful is False
+    assert tied_cell.faster == "inconclusive"
+
+    # 1 noisy "A" win + 3 inconclusive cells (3/4 inconclusive) -> overall "inconclusive"
+    winner_4, speedup_4 = _compute_overall_verdict([noisy_a_win] + [tied_cell] * 3, 0.05)
+    assert winner_4 == "inconclusive"
+    assert speedup_4 is None
+
+    # 1 noisy "A" win + 7 inconclusive cells (7/8 inconclusive) -> overall "inconclusive"
+    winner_8, speedup_8 = _compute_overall_verdict([noisy_a_win] + [tied_cell] * 7, 0.05)
+    assert winner_8 == "inconclusive"
+    assert speedup_8 is None
+
+
+def test_regression_batched_gc_disabled_during_timing_and_restored_on_exception(
+    tmp_path: Path,
+) -> None:
+    gc_probe_sol = _write_py(
+        tmp_path,
+        "gc_probe.py",
+        """
+import gc
+
+class Solution:
+    def probe(self, x: int) -> int:
+        assert gc.isenabled() is False, "GC must be disabled inside timed batch"
+        return x + 1
+""",
+    )
+    boom_sol = _write_py(
+        tmp_path,
+        "gc_boom.py",
+        """
+import gc
+
+class Solution:
+    def probe(self, x: int) -> int:
+        assert gc.isenabled() is False
+        raise RuntimeError("boom during timed batch")
+""",
+    )
+    status_path = tmp_path / "status.json"
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        sol_ok = load_solution(gc_probe_sol)
+        avg_ns = _worker._time_batched_sample(
+            sol_ok,
+            (42,),
+            8,
+            label="solution",
+            size=1,
+            stratum="default",
+            status_path=status_path,
+        )
+        assert avg_ns > 0.0
+        assert gc.isenabled() is True
+
+        sol_err = load_solution(boom_sol)
+        with pytest.raises(_worker._WorkerRuntimeError, match="boom during timed batch"):
+            _worker._time_batched_sample(
+                sol_err,
+                (42,),
+                4,
+                label="solution",
+                size=1,
+                stratum="default",
+                status_path=status_path,
+            )
+        assert gc.isenabled() is True
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+def test_regression_opcode_determinism_c_builtin_caveat_and_wall_clock_precedence(
+    tmp_path: Path,
+) -> None:
+    builtin_sol = _write_py(
+        tmp_path,
+        "builtin_sum.py",
+        """
+class Solution:
+    def total(self, nums: list[int]) -> int:
+        return sum(nums)
+""",
+    )
+    loop_sol = _write_py(
+        tmp_path,
+        "py_loop_sum.py",
+        """
+class Solution:
+    def total(self, nums: list[int]) -> int:
+        s = 0
+        for x in nums:
+            s += x
+        return s
+""",
+    )
+    cfg = _write_py(
+        tmp_path,
+        "cfg_opcodes.py",
+        """
+from leetbench.generators import gen_list
+SIZES = [1000, 10000, 100000, 400000]
+STRATA = ["random"]
+def generate(n, rng, stratum):
+    return (gen_list(n, rng, stratum),)
+""",
+    )
+    status_path = tmp_path / "status.json"
+    op_10 = _worker._run_opcodes_single(
+        {
+            "solution_path": str(builtin_sol),
+            "config_path": str(cfg),
+            "size": 10,
+            "stratum": "random",
+            "seed": 42,
+        },
+        status_path,
+    )
+    op_1000 = _worker._run_opcodes_single(
+        {
+            "solution_path": str(builtin_sol),
+            "config_path": str(cfg),
+            "size": 1000,
+            "stratum": "random",
+            "seed": 42,
+        },
+        status_path,
+    )
+    assert op_10["agreed"] is True
+    assert op_1000["agreed"] is True
+    assert op_10["run1_opcodes"] == op_10["run2_opcodes"]
+    # sum(nums) executes the same tiny constant number of Python opcodes in solution frame
+    assert op_10["opcodes"] == op_1000["opcodes"]
+    assert op_10["opcodes"] < 20
+
+    loop_10 = _worker._run_opcodes_single(
+        {
+            "solution_path": str(loop_sol),
+            "config_path": str(cfg),
+            "size": 10,
+            "stratum": "random",
+            "seed": 42,
+        },
+        status_path,
+    )
+    loop_1000 = _worker._run_opcodes_single(
+        {
+            "solution_path": str(loop_sol),
+            "config_path": str(cfg),
+            "size": 1000,
+            "stratum": "random",
+            "seed": 42,
+        },
+        status_path,
+    )
+    assert loop_10["agreed"] is True and loop_1000["agreed"] is True
+    assert loop_1000["opcodes"] > loop_10["opcodes"] + 1000
+
+    # End-to-end: sum(nums) has O(1) Python opcodes over [1000..400000] while wall-clock scales O(N);
+    # opcode scaling must NOT override wall-clock scaling.
+    res = run_benchmark(builtin_sol, cfg, samples=6, warmup=2, profile=False)
+    assert res.opcode_note == OPCODE_NOTE
+    assert len(res.opcode_scaling) == 1
+    assert res.opcode_scaling[0].classification == "O(1)"
+    assert res.opcode_scaling[0].disclaimer == OPCODE_NOTE
+    assert res.scaling[0].classification != "O(1)"
+
+
+def test_regression_adaptive_ladder_budget_stops_cleanly_while_explicit_sizes_runs_all(
+    tmp_path: Path,
+) -> None:
+    cubic_sol = _write_py(
+        tmp_path,
+        "cubic.py",
+        """
+class Solution:
+    def work(self, n: int) -> int:
+        total = 0
+        for i in range(n):
+            for j in range(n):
+                for k in range(n):
+                    total += (i ^ j ^ k) & 1
+        return total
+""",
+    )
+    cfg_adaptive = _write_py(
+        tmp_path,
+        "cfg_adaptive.py",
+        """
+STRATA = ["default"]
+def generate(n, rng, stratum):
+    return (n,)
+""",
+    )
+    res_adaptive = run_benchmark(
+        cubic_sol,
+        cfg_adaptive,
+        samples=3,
+        warmup=1,
+        timeout=5.0,
+        profile=False,
+    )
+    assert res_adaptive.config.sizes_explicit is False
+    assert len(res_adaptive.config.sizes) >= 1
+    assert len(res_adaptive.config.sizes) < len(DEFAULT_ADAPTIVE_SIZES)
+    assert max(res_adaptive.config.sizes) < DEFAULT_ADAPTIVE_SIZES[-1]
+
+    cfg_explicit = _write_py(
+        tmp_path,
+        "cfg_explicit.py",
+        """
+SIZES = [10, 20, 30, 40]
+STRATA = ["default"]
+def generate(n, rng, stratum):
+    return (n,)
+""",
+    )
+    res_explicit = run_benchmark(
+        cubic_sol,
+        cfg_explicit,
+        samples=3,
+        warmup=1,
+        timeout=5.0,
+        profile=False,
+    )
+    assert res_explicit.config.sizes_explicit is True
+    assert res_explicit.config.sizes == [10, 20, 30, 40]
+    assert [m.size for m in res_explicit.measurements] == [10, 20, 30, 40]
 
 
 # ---------------------------------------------------------------------------

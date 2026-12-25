@@ -7,15 +7,17 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import os
 import pstats
 import random
+import statistics
 import sys
 import time
 import traceback
 import tracemalloc
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from leetbench.discovery import load_config, load_solution
 from leetbench.models import (
@@ -26,6 +28,10 @@ from leetbench.models import (
     SolutionInfo,
 )
 from leetbench.structures import clone_value, safe_repr, values_equal
+
+_TARGET_BATCH_NS: Final[float] = 1_000_000.0
+_MAX_REPS: Final[int] = 512
+_MAX_PREP_NS_PER_SAMPLE: Final[float] = 25_000_000.0
 
 
 def derive_case_seed(
@@ -301,6 +307,125 @@ def _run_validate_single(req: dict[str, Any], status_path: Path) -> dict[str, An
     return {"ok": True, "cases_validated": cases_per_stratum}
 
 
+def _compute_reps(est_call_ns: float, est_prep_ns: float) -> int:
+    raw_reps = max(1, math.ceil(_TARGET_BATCH_NS / max(est_call_ns, 50.0)))
+    if est_prep_ns > 0.0:
+        prep_cap = max(1, int(_MAX_PREP_NS_PER_SAMPLE // est_prep_ns))
+    else:
+        prep_cap = _MAX_REPS
+    return max(1, min(raw_reps, _MAX_REPS, prep_cap))
+
+
+def _probe_once(
+    sol: LoadedSolution,
+    base_args: tuple[Any, ...],
+    *,
+    label: str,
+    size: int,
+    stratum: str,
+    status_path: Path,
+) -> tuple[float, float]:
+    _write_status(status_path, label, size, stratum)
+    try:
+        t_p0 = time.perf_counter_ns()
+        call_args = clone_value(base_args)
+        instance = sol.solution_cls()
+        fn = getattr(instance, sol.info.method_name)
+        t_p1 = time.perf_counter_ns()
+
+        t_c0 = time.perf_counter_ns()
+        fn(*call_args)
+        t_c1 = time.perf_counter_ns()
+    except Exception as exc:
+        raise _WorkerRuntimeError(
+            solution_label=label,
+            size=size,
+            stratum=stratum,
+            message=f"Runtime error in {label} (size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}",
+            traceback_text=traceback.format_exc(),
+        ) from exc
+    return float(t_p1 - t_p0), float(t_c1 - t_c0)
+
+
+def _calibrate_reps(
+    sol: LoadedSolution,
+    base_args: tuple[Any, ...],
+    *,
+    warmup: int,
+    label: str,
+    size: int,
+    stratum: str,
+    status_path: Path,
+) -> tuple[int, float, float]:
+    _write_status(status_path, label, size, stratum)
+    n_probe = max(warmup, 1)
+    prep_samples: list[float] = []
+    call_samples: list[float] = []
+    for _ in range(n_probe):
+        prep_ns, call_ns = _probe_once(
+            sol,
+            base_args,
+            label=label,
+            size=size,
+            stratum=stratum,
+            status_path=status_path,
+        )
+        prep_samples.append(prep_ns)
+        call_samples.append(call_ns)
+    est_call_ns = float(statistics.median(call_samples))
+    est_prep_ns = float(statistics.median(prep_samples))
+    reps = _compute_reps(est_call_ns, est_prep_ns)
+    return reps, est_call_ns, est_prep_ns
+
+
+def _time_batched_sample(
+    sol: LoadedSolution,
+    sample_args: tuple[Any, ...],
+    reps: int,
+    *,
+    label: str,
+    size: int,
+    stratum: str,
+    status_path: Path,
+) -> float:
+    _write_status(status_path, label, size, stratum)
+    try:
+        batches = [clone_value(sample_args) for _ in range(reps)]
+        instances = [sol.solution_cls() for _ in range(reps)]
+        methods = [getattr(inst, sol.info.method_name) for inst in instances]
+    except Exception as exc:
+        raise _WorkerRuntimeError(
+            solution_label=label,
+            size=size,
+            stratum=stratum,
+            message=f"Runtime error in {label} (size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}",
+            traceback_text=traceback.format_exc(),
+        ) from exc
+
+    gc.collect()
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        t0 = time.perf_counter_ns()
+        for fn, call_args in zip(methods, batches):
+            fn(*call_args)
+        t1 = time.perf_counter_ns()
+    except Exception as exc:
+        raise _WorkerRuntimeError(
+            solution_label=label,
+            size=size,
+            stratum=stratum,
+            message=f"Runtime error in {label} (size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}",
+            traceback_text=traceback.format_exc(),
+        ) from exc
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+    del batches, instances, methods
+    return float(t1 - t0) / reps
+
+
 def _run_measure_single(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
     size = int(req["size"])
     stratum = str(req["stratum"])
@@ -311,36 +436,45 @@ def _run_measure_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
 
     sol = load_solution(req["solution_path"], method=req.get("method"))
     config = load_config(req["config_path"], strata=[stratum])
-    case_seed = derive_case_seed(seed, size, stratum, 0)
-    base_args = _generate_case_args(
-        config, size, stratum, case_seed, [sol.info], status_path
+    case_seed_0 = derive_case_seed(seed, size, stratum, 0)
+    base_args_0 = _generate_case_args(
+        config, size, stratum, case_seed_0, [sol.info], status_path
+    )
+
+    reps, _, _ = _calibrate_reps(
+        sol,
+        base_args_0,
+        warmup=warmup,
+        label=label,
+        size=size,
+        stratum=stratum,
+        status_path=status_path,
     )
 
     raw_ns: list[float] = []
-    _write_status(status_path, label, size, stratum)
-    try:
-        for i in range(warmup + samples):
-            instance = sol.solution_cls()
-            fn = getattr(instance, sol.info.method_name)
-            call_args = clone_value(base_args)
-            gc.collect()
-            t0 = time.perf_counter_ns()
-            fn(*call_args)
-            t1 = time.perf_counter_ns()
-            if i >= warmup:
-                raw_ns.append(float(t1 - t0))
-    except Exception as exc:
-        raise _WorkerRuntimeError(
-            solution_label=label,
-            size=size,
-            stratum=stratum,
-            message=f"Runtime error in {label} (size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}",
-            traceback_text=traceback.format_exc(),
-        ) from exc
+    for s in range(samples):
+        if s == 0:
+            sample_args = base_args_0
+        else:
+            case_seed = derive_case_seed(seed, size, stratum, s)
+            sample_args = _generate_case_args(
+                config, size, stratum, case_seed, [sol.info], status_path
+            )
+        raw_ns.append(
+            _time_batched_sample(
+                sol,
+                sample_args,
+                reps,
+                label=label,
+                size=size,
+                stratum=stratum,
+                status_path=status_path,
+            )
+        )
 
     current_bytes, peak_bytes = _measure_memory_single(
         sol,
-        base_args,
+        base_args_0,
         label=label,
         size=size,
         stratum=stratum,
@@ -349,8 +483,95 @@ def _run_measure_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
     return {
         "ok": True,
         "raw_ns": raw_ns,
+        "inner_reps": reps,
         "current_bytes": current_bytes,
         "peak_bytes": peak_bytes,
+    }
+
+
+def _run_opcodes_single(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
+    size = int(req["size"])
+    stratum = str(req["stratum"])
+    seed = int(req["seed"])
+    label = str(req.get("solution_label", "solution"))
+
+    sol = load_solution(req["solution_path"], method=req.get("method"))
+    config = load_config(req["config_path"], strata=[stratum])
+    case_seed_0 = derive_case_seed(seed, size, stratum, 0)
+    base_args = _generate_case_args(
+        config, size, stratum, case_seed_0, [sol.info], status_path
+    )
+
+    sol_file_raw = sol.info.file_path
+    sol_path_norm = os.path.normcase(os.path.realpath(sol_file_raw))
+    code_cache: dict[Any, bool] = {}
+
+    def _is_solution_code(code: Any) -> bool:
+        cached = code_cache.get(code)
+        if cached is not None:
+            return cached
+        filename = code.co_filename
+        if filename == sol_file_raw:
+            matched = True
+        elif not filename or filename.startswith("<"):
+            matched = False
+        else:
+            matched = os.path.normcase(os.path.realpath(filename)) == sol_path_norm
+        code_cache[code] = matched
+        return matched
+
+    def _trace_once() -> int:
+        _write_status(status_path, label, size, stratum)
+        try:
+            instance = sol.solution_cls()
+            fn = getattr(instance, sol.info.method_name)
+            call_args = clone_value(base_args)
+            opcode_count = 0
+
+            def _local_trace(frame: Any, event: str, arg: Any) -> Any:
+                nonlocal opcode_count
+                if event == "opcode":
+                    opcode_count += 1
+                return _local_trace
+
+            def _global_trace(frame: Any, event: str, arg: Any) -> Any:
+                if event == "call" and _is_solution_code(frame.f_code):
+                    frame.f_trace_opcodes = True
+                    frame.f_trace_lines = False
+                    return _local_trace
+                return None
+
+            prev_trace = sys.gettrace()
+            sys.settrace(_global_trace)
+            try:
+                fn(*call_args)
+            finally:
+                sys.settrace(prev_trace)
+            return opcode_count
+        except Exception as exc:
+            raise _WorkerRuntimeError(
+                solution_label=label,
+                size=size,
+                stratum=stratum,
+                message=(
+                    f"Opcode pass failed in {label} "
+                    f"(size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}"
+                ),
+                traceback_text=traceback.format_exc(),
+            ) from exc
+
+    # Priming pass for CPython 3.12+ lazy f_trace_opcodes / monitoring initialization,
+    # followed by two measured passes to verify determinism.
+    _ = _trace_once()
+    run1 = _trace_once()
+    run2 = _trace_once()
+    agreed = run1 == run2
+    return {
+        "ok": True,
+        "agreed": agreed,
+        "opcodes": run1 if agreed else None,
+        "run1_opcodes": run1,
+        "run2_opcodes": run2,
     }
 
 
@@ -586,76 +807,99 @@ def _run_compare_pair(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
     sol_a = load_solution(req["solution_a_path"], method=req.get("method_a"))
     sol_b = load_solution(req["solution_b_path"], method=req.get("method_b"))
     config = load_config(req["config_path"], strata=[stratum])
-    case_seed = derive_case_seed(seed, size, stratum, 0)
-    base_args = _generate_case_args(
-        config, size, stratum, case_seed, [sol_a.info, sol_b.info], status_path
+    case_seed_0 = derive_case_seed(seed, size, stratum, 0)
+    base_args_0 = _generate_case_args(
+        config, size, stratum, case_seed_0, [sol_a.info, sol_b.info], status_path
     )
 
-    for _ in range(warmup):
-        _invoke_solution(
-            sol_a,
-            clone_value(base_args),
-            label="solution_a",
-            size=size,
-            stratum=stratum,
-            status_path=status_path,
+    n_probe = max(warmup, 1)
+    prep_a_samples: list[float] = []
+    call_a_samples: list[float] = []
+    prep_b_samples: list[float] = []
+    call_b_samples: list[float] = []
+
+    for p_idx in range(n_probe):
+        order = ("A", "B") if (p_idx % 2 == 0) else ("B", "A")
+        for label_code in order:
+            if label_code == "A":
+                prep_ns, call_ns = _probe_once(
+                    sol_a,
+                    base_args_0,
+                    label="solution_a",
+                    size=size,
+                    stratum=stratum,
+                    status_path=status_path,
+                )
+                prep_a_samples.append(prep_ns)
+                call_a_samples.append(call_ns)
+            else:
+                prep_ns, call_ns = _probe_once(
+                    sol_b,
+                    base_args_0,
+                    label="solution_b",
+                    size=size,
+                    stratum=stratum,
+                    status_path=status_path,
+                )
+                prep_b_samples.append(prep_ns)
+                call_b_samples.append(call_ns)
+
+    est_a_ns = float(statistics.median(call_a_samples))
+    est_prep_a_ns = float(statistics.median(prep_a_samples))
+    est_b_ns = float(statistics.median(call_b_samples))
+    est_prep_b_ns = float(statistics.median(prep_b_samples))
+
+    if 0.5 <= (est_a_ns / max(est_b_ns, 1.0)) <= 2.0:
+        shared_reps = _compute_reps(
+            max(est_a_ns, est_b_ns),
+            max(est_prep_a_ns, est_prep_b_ns),
         )
-        _invoke_solution(
-            sol_b,
-            clone_value(base_args),
-            label="solution_b",
-            size=size,
-            stratum=stratum,
-            status_path=status_path,
-        )
+        reps_a = shared_reps
+        reps_b = shared_reps
+    else:
+        reps_a = _compute_reps(est_a_ns, est_prep_a_ns)
+        reps_b = _compute_reps(est_b_ns, est_prep_b_ns)
 
     raw_a_ns: list[float] = []
     raw_b_ns: list[float] = []
     for r in range(samples):
+        if r == 0:
+            sample_args = base_args_0
+        else:
+            case_seed = derive_case_seed(seed, size, stratum, r)
+            sample_args = _generate_case_args(
+                config, size, stratum, case_seed, [sol_a.info, sol_b.info], status_path
+            )
         order = ("A", "B") if (r % 2 == 0) else ("B", "A")
         for label_code in order:
             if label_code == "A":
-                _write_status(status_path, "solution_a", size, stratum)
-                try:
-                    inst_a = sol_a.solution_cls()
-                    fn_a = getattr(inst_a, sol_a.info.method_name)
-                    args_a = clone_value(base_args)
-                    gc.collect()
-                    t0 = time.perf_counter_ns()
-                    fn_a(*args_a)
-                    t1 = time.perf_counter_ns()
-                    raw_a_ns.append(float(t1 - t0))
-                except Exception as exc:
-                    raise _WorkerRuntimeError(
-                        solution_label="solution_a",
+                raw_a_ns.append(
+                    _time_batched_sample(
+                        sol_a,
+                        sample_args,
+                        reps_a,
+                        label="solution_a",
                         size=size,
                         stratum=stratum,
-                        message=f"Runtime error in solution_a (size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}",
-                        traceback_text=traceback.format_exc(),
-                    ) from exc
+                        status_path=status_path,
+                    )
+                )
             else:
-                _write_status(status_path, "solution_b", size, stratum)
-                try:
-                    inst_b = sol_b.solution_cls()
-                    fn_b = getattr(inst_b, sol_b.info.method_name)
-                    args_b = clone_value(base_args)
-                    gc.collect()
-                    t0 = time.perf_counter_ns()
-                    fn_b(*args_b)
-                    t1 = time.perf_counter_ns()
-                    raw_b_ns.append(float(t1 - t0))
-                except Exception as exc:
-                    raise _WorkerRuntimeError(
-                        solution_label="solution_b",
+                raw_b_ns.append(
+                    _time_batched_sample(
+                        sol_b,
+                        sample_args,
+                        reps_b,
+                        label="solution_b",
                         size=size,
                         stratum=stratum,
-                        message=f"Runtime error in solution_b (size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}",
-                        traceback_text=traceback.format_exc(),
-                    ) from exc
+                        status_path=status_path,
+                    )
+                )
 
     cur_a, peak_a = _measure_memory_single(
         sol_a,
-        base_args,
+        base_args_0,
         label="solution_a",
         size=size,
         stratum=stratum,
@@ -663,7 +907,7 @@ def _run_compare_pair(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
     )
     cur_b, peak_b = _measure_memory_single(
         sol_b,
-        base_args,
+        base_args_0,
         label="solution_b",
         size=size,
         stratum=stratum,
@@ -674,6 +918,8 @@ def _run_compare_pair(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
         "ok": True,
         "raw_a_ns": raw_a_ns,
         "raw_b_ns": raw_b_ns,
+        "inner_reps_a": reps_a,
+        "inner_reps_b": reps_b,
         "mem_a": {"current_bytes": cur_a, "peak_bytes": peak_a},
         "mem_b": {"current_bytes": cur_b, "peak_bytes": peak_b},
     }
@@ -685,6 +931,8 @@ def _dispatch(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
         return _run_validate_single(req, status_path)
     if mode == "measure_single":
         return _run_measure_single(req, status_path)
+    if mode == "opcodes_single":
+        return _run_opcodes_single(req, status_path)
     if mode == "profile_single":
         return _run_profile_single(req, status_path)
     if mode == "differential_pair":

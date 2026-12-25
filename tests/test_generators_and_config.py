@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from leetbench.discovery import (
+    DEFAULT_ADAPTIVE_SIZES,
+    discover_config,
     load_config,
     load_solution,
     validate_generator_compatibility,
@@ -189,7 +191,7 @@ def test_gen_matrix_strata_valid(n: int, stratum: str) -> None:
 @pytest.mark.parametrize(
     "config_body",
     [
-        "def generate(n, rng): return ([],)",  # missing SIZES
+        "SIZES = 123\ndef generate(n, rng): return ([],)",  # non-list SIZES
         "SIZES = []\ndef generate(n, rng): return ([],)",  # empty SIZES
         "SIZES = [True, 10]\ndef generate(n, rng): return ([],)",  # bool in SIZES
         "SIZES = [10.5]\ndef generate(n, rng): return ([],)",  # float in SIZES
@@ -220,6 +222,82 @@ def test_invalid_configs_raise_config_validation_error(
     cfg_path = _write_py(tmp_path, "bad_cfg.py", config_body)
     with pytest.raises(ConfigValidationError):
         load_config(cfg_path)
+
+
+def test_optional_sizes_falls_back_to_adaptive_ladder(tmp_path: Path) -> None:
+    cfg_omitted = _write_py(
+        tmp_path,
+        "cfg_omitted.py",
+        "def generate(n, rng):\n    return (list(range(n)),)\n",
+    )
+    loaded_omitted = load_config(cfg_omitted)
+    assert loaded_omitted.sizes == list(DEFAULT_ADAPTIVE_SIZES)
+    assert loaded_omitted.sizes_explicit is False
+
+    cfg_none = _write_py(
+        tmp_path,
+        "cfg_none.py",
+        "SIZES = None\ndef generate(n, rng):\n    return (list(range(n)),)\n",
+    )
+    loaded_none = load_config(cfg_none)
+    assert loaded_none.sizes == list(DEFAULT_ADAPTIVE_SIZES)
+    assert loaded_none.sizes_explicit is False
+
+    cfg_explicit = _write_py(
+        tmp_path,
+        "cfg_explicit.py",
+        "SIZES = [50, 10]\ndef generate(n, rng):\n    return (list(range(n)),)\n",
+    )
+    loaded_explicit = load_config(cfg_explicit)
+    assert loaded_explicit.sizes == [10, 50]
+    assert loaded_explicit.sizes_explicit is True
+
+
+def test_discover_config_priority_conflicts_git_boundary_and_missing(
+    tmp_path: Path,
+) -> None:
+    # 1. Solution-dir priority beats cwd config.py
+    sol_dir = tmp_path / "prob"
+    cwd_dir = tmp_path / "cwd"
+    sol_dir.mkdir()
+    cwd_dir.mkdir()
+    sol_file = _write_py(sol_dir, "sol.py", "class Solution:\n    def f(self, x): return x\n")
+    sol_cfg = _write_py(sol_dir, "config.py", "def generate(n, rng): return (n,)\n")
+    cwd_cfg = _write_py(cwd_dir, "config.py", "def generate(n, rng): return (n,)\n")
+    assert discover_config([sol_file], start_dir=cwd_dir) == sol_cfg.resolve()
+
+    # 2. Multi-dir conflict raises ConfigValidationError
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_sol = _write_py(other_dir, "sol_b.py", "class Solution:\n    def f(self, x): return x\n")
+    _write_py(other_dir, "config.py", "def generate(n, rng): return (n,)\n")
+    with pytest.raises(ConfigValidationError, match="Multiple config.py"):
+        discover_config([sol_file, other_sol], start_dir=cwd_dir)
+
+    # 3. CWD fallback when solution dir has no config.py
+    no_cfg_dir = tmp_path / "no_cfg"
+    no_cfg_dir.mkdir()
+    lonely_sol = _write_py(no_cfg_dir, "lonely.py", "class Solution:\n    def f(self, x): return x\n")
+    assert discover_config([lonely_sol], start_dir=cwd_dir) == cwd_cfg.resolve()
+
+    # 4. Upward walk finds config.py at .git root, but stops at .git root and does not escape above it
+    outer_dir = tmp_path / "outer"
+    repo_root = outer_dir / "repo"
+    nested_sub = repo_root / "a" / "b"
+    empty_cwd = tmp_path / "empty_cwd"
+    nested_sub.mkdir(parents=True)
+    empty_cwd.mkdir()
+    (repo_root / ".git").mkdir()
+    _write_py(outer_dir, "config.py", "def generate(n, rng): return (n,)\n")
+    nested_sol = _write_py(nested_sub, "sol.py", "class Solution:\n    def f(self, x): return x\n")
+
+    # Without repo_root/config.py, upward walk stops at .git root and must NOT pick outer_dir/config.py
+    with pytest.raises(FileNotFoundError):
+        discover_config([nested_sol], start_dir=empty_cwd)
+
+    # With repo_root/config.py, upward walk checks and returns repo_root/config.py
+    repo_cfg = _write_py(repo_root, "config.py", "def generate(n, rng): return (n,)\n")
+    assert discover_config([nested_sol], start_dir=empty_cwd) == repo_cfg.resolve()
 
 
 def test_missing_config_file_and_strata_override_errors(tmp_path: Path) -> None:

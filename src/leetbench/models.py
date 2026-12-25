@@ -103,6 +103,7 @@ class LoadedConfig:
     generate_fn: Callable[..., tuple[Any, ...]]
     validate_fn: Callable[..., bool] | None = None
     compare_outputs_fn: Callable[..., bool] | None = None
+    sizes_explicit: bool = True
 
 
 @dataclass(slots=True)
@@ -117,6 +118,7 @@ class ConfigSummary:
     has_validate: bool
     has_compare_outputs: bool
     input_type: str | None
+    sizes_explicit: bool = True
 
 
 @dataclass(slots=True)
@@ -130,6 +132,7 @@ class TimingStats:
     max_ns: float
     p95_ns: float
     raw_ns: list[float]
+    inner_reps: int = 1
 
 
 @dataclass(slots=True)
@@ -141,11 +144,22 @@ class MemoryStats:
 
 
 @dataclass(slots=True)
+class OpcodeStats:
+    measured: bool
+    opcodes: int | None
+    run1_opcodes: int | None = None
+    run2_opcodes: int | None = None
+    agreed: bool = False
+    note: str = ""
+
+
+@dataclass(slots=True)
 class SizeMeasurement:
     size: int
     stratum: str
     timing: TimingStats
     memory: MemoryStats
+    opcodes: OpcodeStats | None = None
 
 
 @dataclass(slots=True)
@@ -171,6 +185,8 @@ class ScalingResult:
     runner_up: ModelFit | None
     candidates: list[ModelFit]
     disclaimer: str
+    bootstrap_support: float | None = None
+    bootstrap_distribution: dict[str, float] | None = None
 
 
 @dataclass(slots=True)
@@ -237,6 +253,12 @@ class ComparisonEntry:
     faster: str
     statistically_meaningful: bool
     note: str
+    ratio_a_over_b: float | None = None
+    ci_low_a_over_b: float | None = None
+    ci_high_a_over_b: float | None = None
+    noise_floor: float | None = None
+    opcodes_a: OpcodeStats | None = None
+    opcodes_b: OpcodeStats | None = None
 
 
 @dataclass(slots=True)
@@ -251,6 +273,8 @@ class RunResult:
     diagnostics_note: str
     profile: ProfileResult
     conclusions: list[str]
+    opcode_scaling: list[ScalingResult] = field(default_factory=list)
+    opcode_note: str = ""
 
 
 @dataclass(slots=True)
@@ -270,3 +294,7 @@ class CompareResult:
     overall_winner: str
     overall_speedup: float | None
     conclusions: list[str]
+    aa_noise_floor: float | None = None
+    opcode_scaling_a: list[ScalingResult] = field(default_factory=list)
+    opcode_scaling_b: list[ScalingResult] = field(default_factory=list)
+    opcode_note: str = ""

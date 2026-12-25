@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from leetbench.analysis import SCALING_DISCLAIMER, analyze_ast, fit_complexity
+from leetbench.analysis import (
+    OPCODE_NOTE,
+    SCALING_DISCLAIMER,
+    _fit_growth_model,
+    analyze_ast,
+    fit_complexity,
+    fit_opcode_scaling,
+)
 
 
 def _write_py(tmp_path: Path, name: str, code: str) -> Path:
@@ -121,14 +128,124 @@ def test_fit_complexity_inconclusive_preconditions() -> None:
 
 
 def test_fit_complexity_ambiguous_n_vs_nlogn_inconclusive() -> None:
-    # Over [100, 200, 400, 800], N * log2(N)^0.3 yields a close tie between O(N log N) and O(N).
+    # Over [100, 200, 400, 800], N * log2(N)^0.22 yields a close tie between O(N log N) and O(N) under k=2 BIC.
     sizes = [100, 200, 400, 800]
-    pts = [(n, float(n) * (math.log2(n) ** 0.3) * 100.0) for n in sizes]
+    pts = [(n, float(n) * (math.log2(n) ** 0.22) * 100.0) for n in sizes]
     res = fit_complexity(pts)
     assert res.is_inconclusive is True
     assert res.classification == "inconclusive"
     assert "Ambiguous" in res.reason
     assert res.disclaimer == SCALING_DISCLAIMER
+
+
+def test_regression_clamped_intercept_bic_charges_k_2() -> None:
+    # Choose y where unconstrained OLS has b < 0, triggering clamp to b = 0.0.
+    x = [100.0, 200.0, 400.0, 800.0]
+    y = [950.0, 2000.0, 4000.0, 8050.0]
+    m = len(y)
+    mean_y = sum(y) / m
+    ss_tot = sum((yi - mean_y) ** 2 for yi in y)
+    fit = _fit_growth_model("O(N)", x, y, mean_y, ss_tot, allow=True)
+    assert fit.valid is True
+    assert fit.b_coeff == 0.0
+    mse = sum((yi - fit.a_coeff * xi) ** 2 for xi, yi in zip(x, y)) / m
+    expected_bic_k2 = m * math.log(max(mse, 1e-18)) + 2 * math.log(m)
+    expected_bic_k1 = m * math.log(max(mse, 1e-18)) + 1 * math.log(m)
+    assert math.isclose(fit.bic, expected_bic_k2, rel_tol=1e-9, abs_tol=1e-9)
+    assert not math.isclose(fit.bic, expected_bic_k1, rel_tol=1e-6, abs_tol=1e-6)
+
+    # Also verify via fit_complexity that an O(N) curve whose runner-up is clamped has k=2 BIC.
+    res = fit_complexity(list(zip([int(v) for v in x], y)))
+    assert res.best_fit is not None
+    assert res.best_fit.complexity == "O(N)"
+    assert res.best_fit.b_coeff == 0.0
+    assert math.isclose(res.best_fit.bic, expected_bic_k2, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def test_regression_o1_outright_win_omits_runner_up() -> None:
+    pts = [(100, 2500.0), (400, 2520.0), (1600, 2490.0), (6400, 2510.0)]
+    res = fit_complexity(pts, stratum="o1_flat")
+    assert res.is_inconclusive is False
+    assert res.classification == "O(1)"
+    assert res.best_fit is not None
+    assert res.best_fit.complexity == "O(1)"
+    assert res.runner_up is None
+
+
+def test_regression_o1_sub_200ns_drift_not_vetoed_by_strong_growth() -> None:
+    # Real O(1) batched timings (e.g. nums[0]) can drift by ~8.5 ns across sizes due to cache
+    # pressure (growth_ratio=1.23 <= 1.30, O(1) NRMSE=0.081 <= 0.12, span=8.5 ns < 200 ns).
+    # Sub-200 ns drift must classify as O(1) rather than letting strong_growth veto O(1)
+    # and fall into the span_ns < 200 ns inconclusive guard.
+    pts = [(20, 36.29), (80, 37.68), (320, 40.28), (1280, 44.76)]
+    res = fit_complexity(pts, stratum="o1_cache_drift")
+    assert res.is_inconclusive is False
+    assert res.classification == "O(1)"
+    assert res.runner_up is None
+
+
+def test_regression_bootstrap_scaling_uncertainty_and_tight_stability() -> None:
+    sizes = [100, 200, 400, 800]
+
+    # Unstable overlapping distribution at largest size: 6 samples at O(N) (80_000) and
+    # 5 samples shifted slightly upward (100_000), so bootstrap flips between O(N) and O(N log N).
+    unstable_samples = [
+        [float(n) * 100.0] * 5 for n in sizes[:-1]
+    ] + [[80_000.0] * 6 + [100_000.0] * 5]
+    unstable_points = [(n, float(n) * 100.0) for n in sizes]
+    res_unstable = fit_complexity(
+        unstable_points,
+        stratum="unstable",
+        raw_samples_ns=unstable_samples,
+        bootstrap_iterations=300,
+        bootstrap_seed=42,
+    )
+    assert res_unstable.is_inconclusive is True
+    assert res_unstable.classification == "inconclusive"
+    assert res_unstable.bootstrap_support is not None
+    assert res_unstable.bootstrap_support < 0.75
+    assert res_unstable.bootstrap_distribution is not None
+    assert "O(N)" in res_unstable.reason
+    assert "O(N log N)" in res_unstable.reason
+
+    # Tight clean per-size distributions retain concrete classification and high support.
+    tight_samples = [
+        [float(n) * 100.0 + 500.0 + delta for delta in (-20.0, -10.0, 0.0, 10.0, 20.0)]
+        for n in sizes
+    ]
+    tight_points = [(n, float(n) * 100.0 + 500.0) for n in sizes]
+    res_tight = fit_complexity(
+        tight_points,
+        stratum="tight",
+        raw_samples_ns=tight_samples,
+        bootstrap_iterations=300,
+        bootstrap_seed=42,
+    )
+    assert res_tight.is_inconclusive is False
+    assert res_tight.classification == "O(N)"
+    assert res_tight.bootstrap_support is not None
+    assert res_tight.bootstrap_support >= 0.75
+
+
+def test_fit_opcode_scaling_constant_and_linear() -> None:
+    # Constant small Python opcode count (e.g. sum(nums)) without hitting 200 ns span guard.
+    res_const = fit_opcode_scaling(
+        [(10, 4), (100, 4), (1000, 4), (10000, 4)],
+        stratum="random",
+    )
+    assert res_const.is_inconclusive is False
+    assert res_const.classification == "O(1)"
+    assert res_const.runner_up is None
+    assert res_const.disclaimer == OPCODE_NOTE
+
+    # Linear opcode loop
+    res_lin = fit_opcode_scaling(
+        [(100, 505), (400, 2005), (1600, 8005), (6400, 32005)],
+        stratum="random",
+    )
+    assert res_lin.is_inconclusive is False
+    assert res_lin.classification == "O(N)"
+    assert res_lin.disclaimer == OPCODE_NOTE
 
 
 def test_fit_complexity_sub_microsecond_quantization_guard() -> None:

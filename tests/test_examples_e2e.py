@@ -117,10 +117,39 @@ def test_examples_run_and_compare_e2e(
         assert sec in proc_cmp_text.stdout
 
     # Example-specific assertions
-    if example_dir == "03_list_vs_deque_queue":
+    if example_dir == "02_quadratic_vs_linear":
+        assert cmp_payload["config"]["sizes"] == [250, 500, 1000, 2000, 4000]
+        assert cmp_payload["overall_winner"] == "B"
+        # linear_two_sum.py (sol_b) must never misclassify as O(sqrt N)
+        for sr in cmp_payload["scaling_b"]:
+            assert sr["classification"] != "O(sqrt N)"
+    elif example_dir == "03_list_vs_deque_queue":
         diag_codes_a = {d["code"] for d in cmp_payload["diagnostics_a"]}
         assert "LOOP_POP_ZERO" in diag_codes_a
         assert "LOOP_POP_ZERO" in proc_cmp_text.stdout
     elif example_dir == "04_multiple_valid_outputs":
         assert cmp_payload["differential"]["used_validator"] is True
         assert cmp_payload["differential"]["used_custom_comparator"] is True
+
+
+def test_example_02_linear_two_sum_run_not_sqrt_n(tmp_path: Path) -> None:
+    ex_path = _EXAMPLES_DIR / "02_quadratic_vs_linear"
+    json_out = tmp_path / "linear_two_sum.json"
+    proc = _run_cli(
+        [
+            "run",
+            str(ex_path / "linear_two_sum.py"),
+            "--config",
+            str(ex_path / "config.py"),
+            "--json-out",
+            str(json_out),
+            "--no-profile",
+            "--no-color",
+        ]
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert payload["config"]["sizes"] == [250, 500, 1000, 2000, 4000]
+    for sr in payload["scaling"]:
+        assert sr["classification"] != "O(sqrt N)"
+        assert sr["classification"] in ("O(N)", "inconclusive")

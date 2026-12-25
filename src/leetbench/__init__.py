@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 from leetbench import generators
-from leetbench.analysis import analyze_ast, fit_complexity
+from leetbench.analysis import (
+    OPCODE_NOTE,
+    analyze_ast,
+    fit_complexity,
+    fit_opcode_scaling,
+)
 from leetbench.discovery import (
+    DEFAULT_ADAPTIVE_SIZES,
+    discover_config,
     load_config,
     load_solution,
     validate_generator_compatibility,
@@ -23,6 +30,7 @@ from leetbench.models import (
     LoadedSolution,
     MemoryStats,
     ModelFit,
+    OpcodeStats,
     ProfileHotspot,
     ProfileResult,
     RunResult,
@@ -69,6 +77,7 @@ __all__ = [
     "ConfigSummary",
     "TimingStats",
     "MemoryStats",
+    "OpcodeStats",
     "SizeMeasurement",
     "ModelFit",
     "ScalingResult",
@@ -93,11 +102,15 @@ __all__ = [
     "values_equal",
     "safe_repr",
     # Discovery
+    "DEFAULT_ADAPTIVE_SIZES",
+    "discover_config",
     "load_solution",
     "load_config",
     "validate_generator_compatibility",
     # Analysis
+    "OPCODE_NOTE",
     "fit_complexity",
+    "fit_opcode_scaling",
     "analyze_ast",
     # Runner
     "run_benchmark",
