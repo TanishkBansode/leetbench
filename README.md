@@ -36,7 +36,7 @@ LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `co
 LeetBench requires **Python >= 3.10** and has **zero runtime third-party dependencies** (`pytest >= 8.0` is an optional dev dependency).
 
 ```bash
-cd cp-bench
+cd leetbench
 
 # Optional: create and activate a virtual environment
 python3 -m venv .venv

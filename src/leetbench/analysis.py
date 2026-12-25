@@ -465,7 +465,7 @@ def _fit_complexity_impl(
         and all(len(s) >= 3 for s in sorted_samples)
     )
 
-    if sorted_iqrs is not None and len(sorted_iqrs) > 0 and not will_bootstrap:
+    if sorted_iqrs is not None and len(sorted_iqrs) > 0:
         noise_ratios = [
             max(0.0, iqr) / max(med, 1e-9) for iqr, med in zip(sorted_iqrs, y)
         ]
