@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import math
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -984,3 +985,252 @@ def test_audit_regressions_majority_threshold_opcodes_and_aa_noise_floor(
     )
     assert floor == 0.05
     assert any("fallback" in m for m in msgs)
+
+
+# ---------------------------------------------------------------------------
+# Fixed-instance timing, multi-probe calibration, mutation probe, caches
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_uses_multiple_probe_instances_not_first_alone(tmp_path: Path) -> None:
+    sol_path = _write_py(
+        tmp_path,
+        "calib_sol.py",
+        """
+class Solution:
+    def work(self, x: int) -> int:
+        s = 0
+        for i in range(x):
+            s += i
+        return s
+""",
+    )
+    sol = load_solution(sol_path)
+    status_path = tmp_path / "status.json"
+    kwargs = {
+        "label": "solution",
+        "size": 1,
+        "stratum": "default",
+        "status_path": status_path,
+    }
+    reps_first_only, _, _ = _worker._calibrate_reps(sol, (0,), warmup=1, **kwargs)
+    reps_multi, _, _ = _worker._calibrate_reps_for_instances(
+        sol, [(0,), (60_000,), (60_000,)], warmup=1, **kwargs
+    )
+    # Instance 0 is an early-exit outlier; median across probes must not
+    # inherit its tiny per-call estimate (which would demand max reps).
+    assert reps_multi < reps_first_only
+    assert reps_multi <= 2
+
+
+def test_mutation_probe_and_batched_reuse(tmp_path: Path) -> None:
+    status_path = tmp_path / "status.json"
+    sorter = load_solution(
+        _write_py(
+            tmp_path,
+            "probe_sorter.py",
+            """
+class Solution:
+    def solve(self, nums: list[int]) -> None:
+        nums.sort()
+""",
+        )
+    )
+    assert (
+        _worker._probe_mutates_input(
+            sorter,
+            ([3, 1, 2],),
+            label="solution",
+            size=3,
+            stratum="default",
+            status_path=status_path,
+        )
+        is True
+    )
+
+    ids_log = tmp_path / "ids.log"
+    summer = load_solution(
+        _write_py(
+            tmp_path,
+            "probe_summer.py",
+            f"""
+from pathlib import Path
+
+class Solution:
+    def solve(self, nums: list[int]) -> int:
+        with Path({str(ids_log)!r}).open("a") as fh:
+            fh.write(str(id(nums)) + "\\n")
+        return sum(nums)
+""",
+        )
+    )
+    assert (
+        _worker._probe_mutates_input(
+            summer,
+            ([3, 1, 2],),
+            label="solution",
+            size=3,
+            stratum="default",
+            status_path=status_path,
+        )
+        is False
+    )
+
+    ids_log.write_text("", encoding="utf-8")
+    common = {
+        "label": "solution",
+        "size": 3,
+        "stratum": "default",
+        "status_path": status_path,
+    }
+    _worker._time_batched_sample(summer, ([1, 2, 3],), 6, reuse_args=True, **common)
+    reused_ids = ids_log.read_text(encoding="utf-8").split()
+    assert len(reused_ids) == 6
+    assert len(set(reused_ids)) == 1  # one shared clone for all reps
+
+    ids_log.write_text("", encoding="utf-8")
+    _worker._time_batched_sample(summer, ([1, 2, 3],), 6, reuse_args=False, **common)
+    cloned_ids = ids_log.read_text(encoding="utf-8").split()
+    assert len(cloned_ids) == 6
+    assert len(set(cloned_ids)) == 6  # fresh clone per rep (all alive in batch)
+
+
+def test_clear_method_caches_clears_cache_and_lru_cache() -> None:
+    from functools import cache, lru_cache
+
+    class Cached:
+        @cache
+        def m(self, x: int) -> int:
+            return x
+
+        @lru_cache(maxsize=None)
+        def n(self, x: int) -> int:
+            return x
+
+    inst = Cached()
+    inst.m(1)
+    inst.n(2)
+    assert inst.m.cache_info().currsize == 1
+    assert inst.n.cache_info().currsize == 1
+    _worker._clear_method_caches(Cached)
+    assert inst.m.cache_info().currsize == 0
+    assert inst.n.cache_info().currsize == 0
+
+
+def test_measure_single_reuses_fixed_instance_for_timing_samples(tmp_path: Path) -> None:
+    gen_log = tmp_path / "gen.log"
+    cfg = _write_py(
+        tmp_path,
+        "fixed_cfg.py",
+        f"""
+from pathlib import Path
+
+SIZES = [10]
+STRATA = ["default"]
+
+def generate(n, rng, stratum):
+    marker = rng.randint(0, 10**9)
+    with Path({str(gen_log)!r}).open("a") as fh:
+        fh.write(str(marker) + "\\n")
+    return ([marker % 97] * n,)
+
+def validate(inputs, output):
+    return output == sum(inputs[0])
+""",
+    )
+    sol = _write_py(
+        tmp_path,
+        "fixed_sol.py",
+        """
+class Solution:
+    def solve(self, nums: list[int]) -> int:
+        return sum(nums)
+""",
+    )
+    res = _worker._dispatch(
+        {
+            "mode": "measure_single",
+            "solution_path": str(sol),
+            "config_path": str(cfg),
+            "size": 10,
+            "stratum": "default",
+            "samples": 5,
+            "warmup": 1,
+            "seed": 42,
+        },
+        tmp_path / "status.json",
+    )
+    assert res["ok"] is True and len(res["raw_ns"]) == 5
+    markers = gen_log.read_text(encoding="utf-8").split()
+    # base instance + 2 extra calibration probes; timing samples (5) do not
+    # generate fresh instances.
+    assert len(markers) == 3
+    assert len(set(markers)) == 3
+
+
+def test_opcode_pass_count_and_helper_discovery(tmp_path: Path) -> None:
+    calls_log = tmp_path / "opcalls.log"
+    sol = _write_py(
+        tmp_path,
+        "op_helper.py",
+        f"""
+from pathlib import Path
+
+def _key(x):
+    return -x
+
+class Solution:
+    def solve(self, nums: list[int]) -> list[int]:
+        with Path({str(calls_log)!r}).open("a") as fh:
+            fh.write("x\\n")
+        return sorted(nums, key=_key) + [self._total(nums)]
+
+    def _total(self, nums: list[int]) -> int:
+        s = 0
+        for v in nums:
+            s += v
+        return s
+""",
+    )
+    cfg = _write_py(
+        tmp_path,
+        "op_cfg.py",
+        """
+SIZES = [3]
+STRATA = ["default"]
+def generate(n, rng, stratum):
+    return ([3, 1, 2],)
+""",
+    )
+    req = {
+        "solution_path": str(sol),
+        "config_path": str(cfg),
+        "size": 3,
+        "stratum": "default",
+        "seed": 42,
+    }
+    op1 = _worker._run_opcodes_single(req, tmp_path / "status.json")
+    op2 = _worker._run_opcodes_single(req, tmp_path / "status.json")
+    assert op1["agreed"] is True and op2["agreed"] is True
+    assert op1["opcodes"] is not None and op1["opcodes"] > 0
+    assert op1["opcodes"] == op2["opcodes"]
+    executions = calls_log.read_text(encoding="utf-8").split()
+    if sys.version_info >= (3, 12) and hasattr(sys, "monitoring"):
+        # sys.monitoring: two agreement passes, no priming pass.
+        assert len(executions) == 4
+    else:
+        # settrace fallback: priming + two agreement passes per dispatch.
+        assert len(executions) == 6
+
+
+def test_bootstrap_ratio_ci_is_paired_for_equal_lengths() -> None:
+    from leetbench.runner import _bootstrap_ratio_ci
+
+    vals_a = [100.0, 200.0, 150.0, 300.0, 120.0, 250.0, 180.0, 220.0]
+    vals_b = [2.0 * v for v in vals_a]
+    low, high = _bootstrap_ratio_ci(vals_a, vals_b, iterations=200, seed=1)
+    assert low is not None and high is not None
+    # Pointwise b_i = 2*a_i: only a paired (common-index) resample keeps the
+    # ratio pinned at 0.5 for every resample; independent resampling spreads.
+    assert low == pytest.approx(0.5)
+    assert high == pytest.approx(0.5)

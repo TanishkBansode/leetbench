@@ -20,8 +20,11 @@ def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[list[
         return ([""] * n,)
 
     if stratum in ("sorted", "reverse_sorted", "adversarial"):
+        # Use long words (100 chars, the official max_str_len) so the
+        # O(K log K) sorting-key cost is not masked by tiny word_len=6
+        # strings. Total work stays bounded at n * 100 characters.
         return (
-            gen_string_list(n, rng, stratum, word_len=6, alphabet="abcdefghij"),
+            gen_string_list(n, rng, stratum, word_len=100, alphabet="abcdefghij"),
         )
 
     alphabet = "abcdefghijklm"
@@ -33,8 +36,16 @@ def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[list[
         ]
     else:
         num_bases = max(1, min(n // 3 + 1, 200))
+        # Mostly short bases, but ~10% long bases (50-100 chars, within
+        # max_str_len=100) so long-word sorting cost is exercised too;
+        # total characters stay bounded (n words, each <= 100 chars).
         bases = [
-            "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 10)))
+            "".join(
+                rng.choice(alphabet)
+                for _ in range(
+                    rng.randint(50, 100) if rng.random() < 0.1 else rng.randint(1, 10)
+                )
+            )
             for _ in range(num_bases)
         ]
 
@@ -43,6 +54,14 @@ def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[list[
         chars = list(rng.choice(bases))
         rng.shuffle(chars)
         strs.append("".join(chars))
+    if stratum == "random" and strs and max(len(s) for s in strs) < 50:
+        # Guarantee at least one long (50-100 char) word regardless of
+        # how the probabilistic base lengths landed.
+        long_chars = [
+            rng.choice(alphabet) for _ in range(rng.randint(50, 100))
+        ]
+        rng.shuffle(long_chars)
+        strs[0] = "".join(long_chars)
     return (strs,)
 
 

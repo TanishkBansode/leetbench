@@ -28,6 +28,15 @@ def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[list[
     elif stratum == "adversarial":
         tail_len = min(n, 200)
         nums = [-100] * (n - tail_len) + list(range(-99, -99 + tail_len))
+    elif stratum == "reverse_sorted":
+        # Input must stay non-decreasing for this problem, so sorting a
+        # reverse_sorted gen_list() would just reproduce the random
+        # stratum. Instead use a sparse strictly-increasing head of
+        # distinct values followed by a long heavy tail of duplicates
+        # of the maximum value, clustered at the end.
+        head_len = min(200, max(1, n // 4)) if n >= 4 else 1
+        head = sorted(rng.sample(range(-100, 100), head_len))
+        nums = head + [100] * (n - head_len)
     else:
         nums = sorted(gen_list(n, rng, stratum, low=-100, high=100))
 

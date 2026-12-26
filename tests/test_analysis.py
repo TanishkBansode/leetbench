@@ -128,7 +128,8 @@ def test_fit_complexity_inconclusive_preconditions() -> None:
 
 
 def test_fit_complexity_ambiguous_n_vs_nlogn_inconclusive() -> None:
-    # Over [100, 200, 400, 800], N * log2(N)^0.22 yields a close tie between O(N log N) and O(N) under k=2 BIC.
+    # Over [100, 200, 400, 800], N * log2(N)^0.22 yields a close tie between O(N log N) and O(N)
+    # in relative RMSE (within the ambiguity ratio guard), so it must be inconclusive.
     sizes = [100, 200, 400, 800]
     pts = [(n, float(n) * (math.log2(n) ** 0.22) * 100.0) for n in sizes]
     res = fit_complexity(pts)
@@ -139,7 +140,11 @@ def test_fit_complexity_ambiguous_n_vs_nlogn_inconclusive() -> None:
 
 
 def test_regression_clamped_intercept_bic_charges_k_2() -> None:
-    # Choose y where unconstrained OLS has b < 0, triggering clamp to b = 0.0.
+    # Choose y where the unconstrained (now weighted) fit has b < 0,
+    # triggering clamp to b = 0.0. Premise update: fitting is WLS with
+    # w_i = 1/y_i and BIC is computed from the weighted MSE it minimizes
+    # (sum(w_i * resid^2) / sum(w_i)), not the raw OLS MSE. The k=2 charge
+    # for a clamped intercept is unchanged.
     x = [100.0, 200.0, 400.0, 800.0]
     y = [950.0, 2000.0, 4000.0, 8050.0]
     m = len(y)
@@ -148,11 +153,27 @@ def test_regression_clamped_intercept_bic_charges_k_2() -> None:
     fit = _fit_growth_model("O(N)", x, y, mean_y, ss_tot, allow=True)
     assert fit.valid is True
     assert fit.b_coeff == 0.0
-    mse = sum((yi - fit.a_coeff * xi) ** 2 for xi, yi in zip(x, y)) / m
-    expected_bic_k2 = m * math.log(max(mse, 1e-18)) + 2 * math.log(m)
-    expected_bic_k1 = m * math.log(max(mse, 1e-18)) + 1 * math.log(m)
+    weights = [1.0 / yi for yi in y]
+    expected_a = sum(wi * xi * yi for wi, xi, yi in zip(weights, x, y)) / sum(
+        wi * xi * xi for wi, xi in zip(weights, x)
+    )
+    assert math.isclose(fit.a_coeff, expected_a, rel_tol=1e-9, abs_tol=1e-9)
+    weighted_mse = (
+        sum(
+            wi * (yi - fit.a_coeff * xi) ** 2
+            for wi, xi, yi in zip(weights, x, y)
+        )
+        / sum(weights)
+    )
+    expected_bic_k2 = m * math.log(max(weighted_mse, 1e-18)) + 2 * math.log(m)
+    expected_bic_k1 = m * math.log(max(weighted_mse, 1e-18)) + 1 * math.log(m)
     assert math.isclose(fit.bic, expected_bic_k2, rel_tol=1e-9, abs_tol=1e-9)
     assert not math.isclose(fit.bic, expected_bic_k1, rel_tol=1e-6, abs_tol=1e-6)
+    # nrmse is now the relative RMSE of the (clamped) WLS fit.
+    rel_rmse = math.sqrt(
+        sum((yi - fit.a_coeff * xi) ** 2 / yi**2 for xi, yi in zip(x, y)) / m
+    )
+    assert math.isclose(fit.nrmse, rel_rmse, rel_tol=1e-9, abs_tol=1e-9)
 
     # Also verify via fit_complexity that an O(N) curve whose runner-up is clamped has k=2 BIC.
     res = fit_complexity(list(zip([int(v) for v in x], y)))
@@ -188,7 +209,9 @@ def test_regression_bootstrap_scaling_uncertainty_and_tight_stability() -> None:
     sizes = [100, 200, 400, 800]
 
     # Unstable overlapping distribution at largest size: 6 samples at O(N) (80_000) and
-    # 5 samples shifted slightly upward (100_000), so bootstrap flips between O(N) and O(N log N).
+    # 5 samples shifted slightly upward (100_000), so bootstrap flips between O(N) and
+    # the nearest super-linear competitor. Since O(N log^2 N) was added between
+    # O(N log N) and O(N sqrt N), that competitor is now O(N log^2 N).
     unstable_samples = [
         [float(n) * 100.0] * 5 for n in sizes[:-1]
     ] + [[80_000.0] * 6 + [100_000.0] * 5]
@@ -206,7 +229,7 @@ def test_regression_bootstrap_scaling_uncertainty_and_tight_stability() -> None:
     assert res_unstable.bootstrap_support < 0.75
     assert res_unstable.bootstrap_distribution is not None
     assert "O(N)" in res_unstable.reason
-    assert "O(N log N)" in res_unstable.reason
+    assert "O(N log^2 N)" in res_unstable.reason
 
     # Tight clean per-size distributions retain concrete classification and high support.
     tight_samples = [
@@ -405,3 +428,267 @@ def test_fit_complexity_applies_iqr_guard_when_bootstrap_is_skipped() -> None:
     assert res_noboot.is_inconclusive is True
     assert "noise" in res_noboot.reason.lower()
 
+
+# ---------------------------------------------------------------------------
+# Added models, N=1 log bases, and AST false-positive / false-negative fixes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("expected_label", "sizes", "fn"),
+    [
+        (
+            "O(N log^2 N)",
+            [100, 400, 1600, 6400, 25600],
+            lambda n: 10.0 * n * (math.log2(n) ** 2) + 50.0,
+        ),
+        (
+            "O(N sqrt N)",
+            [100, 400, 1600, 6400, 25600],
+            lambda n: 10.0 * n * math.sqrt(n) + 50.0,
+        ),
+        (
+            "O(2^N)",
+            [5, 10, 15, 20, 25, 30],
+            lambda n: 0.001 * (2.0**n) + 50.0,
+        ),
+        (
+            "O(N*2^N)",
+            [5, 10, 15, 20, 25, 30],
+            lambda n: 0.001 * n * (2.0**n) + 50.0,
+        ),
+    ],
+)
+def test_fit_complexity_added_models(
+    expected_label: str, sizes: list[int], fn
+) -> None:
+    result = fit_complexity([(n, fn(n)) for n in sizes], stratum="added_models")
+    assert result.is_inconclusive is False
+    assert result.classification == expected_label
+    assert result.best_fit is not None
+    assert result.best_fit.complexity == expected_label
+    # Candidates must appear in complexity order.
+    labels = [c.complexity for c in result.candidates]
+    assert labels == [
+        "O(1)",
+        "O(log N)",
+        "O(sqrt N)",
+        "O(N)",
+        "O(N log N)",
+        "O(N log^2 N)",
+        "O(N sqrt N)",
+        "O(N^2)",
+        "O(N^3)",
+        "O(2^N)",
+        "O(N*2^N)",
+    ]
+
+
+def test_fit_complexity_exponential_models_gated_to_small_sizes() -> None:
+    # With max(size) > 30 the exponential candidates are invalid (gated off)
+    # and huge bases must not overflow while being constructed.
+    sizes = [100, 1000, 10000, 100000, 1000000]
+    result = fit_complexity([(n, 50.0 * n + 100.0) for n in sizes])
+    exp_fits = [c for c in result.candidates if "2^N" in c.complexity]
+    assert len(exp_fits) == 2
+    assert all(fit.valid is False for fit in exp_fits)
+
+
+def test_fit_complexity_log_models_with_size_one() -> None:
+    # log2(max(n, 2)) keeps log bases defined at N=1 instead of disabling
+    # O(log N) / O(N log N) whenever a size of 1 is present.
+    log_result = fit_complexity(
+        [(n, 500.0 * math.log2(max(n, 2)) + 100.0) for n in [1, 2, 4, 8, 16, 32]]
+    )
+    assert log_result.classification == "O(log N)"
+    log_fits = {
+        c.complexity: c for c in log_result.candidates if c.complexity == "O(log N)"
+    }
+    assert log_fits["O(log N)"].valid is True
+
+    nlogn_result = fit_complexity(
+        [
+            (n, 100.0 * n * math.log2(max(n, 2)) + 500.0)
+            for n in [1, 10, 100, 1000, 10000]
+        ]
+    )
+    assert nlogn_result.classification == "O(N log N)"
+
+
+def test_analyze_ast_nested_def_inherits_outer_hash_scope(tmp_path: Path) -> None:
+    sol_path = _write_py(
+        tmp_path,
+        "nested_seen.py",
+        """
+def outer(nums):
+    seen = set(nums)
+    def dfs(u):
+        for i in range(3):
+            if u in seen:
+                pass
+    def shadowed(seen, u):
+        for i in range(3):
+            if u in seen:
+                pass
+    return dfs, shadowed
+""",
+    )
+    warnings = analyze_ast(sol_path)
+    membership = [w for w in warnings if w.code == "LOOP_LINEAR_MEMBERSHIP"]
+    # The closure over the outer set is clean; the parameter named ``seen``
+    # shadows it (and is unannotated), so only that check warns.
+    assert len(membership) == 1
+
+
+def test_analyze_ast_optional_and_union_hash_annotations(tmp_path: Path) -> None:
+    sol_path = _write_py(
+        tmp_path,
+        "optional_seen.py",
+        """
+from typing import Optional, Set, Union
+
+def check(nums, a: Optional[Set[int]], b: Union[dict[int, int], None], c: set[int] | None, d: Optional[list[int]]):
+    for x in nums:
+        if x in a:
+            pass
+        if x in b:
+            pass
+        if x in c:
+            pass
+        if x in d:
+            pass
+""",
+    )
+    warnings = analyze_ast(sol_path)
+    membership = [w for w in warnings if w.code == "LOOP_LINEAR_MEMBERSHIP"]
+    assert [w.symbol for w in membership] == ["d"]
+
+
+def test_analyze_ast_dict_pop_tuple_unpack_and_self_attribute(
+    tmp_path: Path,
+) -> None:
+    sol_path = _write_py(
+        tmp_path,
+        "dict_pop_self.py",
+        """
+class Solution:
+    def __init__(self, nums):
+        self.seen = set(nums)
+
+    def check(self, nums):
+        d = {0: 1}
+        seen, out = set(), []
+        for x in nums:
+            d.pop(0)
+            if x in seen:
+                pass
+            if x in out:
+                pass
+            if x in self.seen:
+                pass
+""",
+    )
+    warnings = analyze_ast(sol_path)
+    codes = [w.code for w in warnings]
+    assert "LOOP_POP_ZERO" not in codes
+    membership = [w for w in warnings if w.code == "LOOP_LINEAR_MEMBERSHIP"]
+    assert [w.symbol for w in membership] == ["out"]
+
+
+def test_analyze_ast_small_constant_membership_exempt(tmp_path: Path) -> None:
+    sol_path = _write_py(
+        tmp_path,
+        "small_const.py",
+        """
+def check(s):
+    for ch in s:
+        if ch in "aeiou":
+            pass
+        if ch in ("(", "[", "{"):
+            pass
+        if ch in ["a", "b"]:
+            pass
+""",
+    )
+    warnings = analyze_ast(sol_path)
+    assert [w for w in warnings if w.code == "LOOP_LINEAR_MEMBERSHIP"] == []
+
+
+def test_analyze_ast_comprehension_traps_warn(tmp_path: Path) -> None:
+    sol_path = _write_py(
+        tmp_path,
+        "comp_traps.py",
+        """
+def check(a, b):
+    x = [v for v in a if v in b]
+    y = [a[i:i + 5] for i in range(len(a) - 5)]
+    z = [sorted(a) for i in range(3)]
+    g = (v for v in a if v in b)
+    clean = [v for v in sorted(a)]
+    return x, y, z, g, clean
+""",
+    )
+    warnings = analyze_ast(sol_path)
+    codes = [w.code for w in warnings]
+    assert codes.count("LOOP_LINEAR_MEMBERSHIP") == 2
+    assert "LOOP_SLICE" in codes
+    # sorted() in the elt runs per iteration; sorted() as the first
+    # iterable is evaluated once and must not warn.
+    assert codes.count("LOOP_REPEATED_SORT") == 1
+
+
+def test_analyze_ast_loop_string_insert_and_linear_scan_traps(
+    tmp_path: Path,
+) -> None:
+    sol_path = _write_py(
+        tmp_path,
+        "loop_traps.py",
+        """
+def check(arr):
+    s = ""
+    res = []
+    total = 0
+    for x in arr:
+        s += str(x)
+        total += x
+        res.insert(0, x)
+        res.insert(x, x)
+        res.insert(len(res), x)
+        res.insert(-1, x)
+        i = arr.index(x)
+        c = arr.count(x)
+        t = sum(arr)
+        mn = min(arr)
+        mx = max(arr, key=len)
+        lo = min(x, 1)
+        hi = max(x, 2)
+    return s, res, total, i, c, t, mn, mx, lo, hi
+""",
+    )
+    warnings = analyze_ast(sol_path)
+    concat = [w for w in warnings if w.code == "LOOP_STRING_CONCAT"]
+    assert len(concat) == 1
+    assert concat[0].severity == "info"
+    insert_warnings = [w for w in warnings if w.code == "LOOP_INSERT_ZERO"]
+    assert len(insert_warnings) == 2
+    scan_warnings = [w for w in warnings if w.code == "LOOP_LINEAR_SCAN"]
+    assert len(scan_warnings) == 5
+
+
+def test_analyze_ast_rebinding_hash_var_to_list_warns(tmp_path: Path) -> None:
+    sol_path = _write_py(
+        tmp_path,
+        "rebound_seen.py",
+        """
+def check(nums):
+    seen = set()
+    seen = nums
+    for x in nums:
+        if x in seen:
+            pass
+""",
+    )
+    warnings = analyze_ast(sol_path)
+    membership = [w for w in warnings if w.code == "LOOP_LINEAR_MEMBERSHIP"]
+    assert len(membership) == 1
+    assert membership[0].symbol == "seen"

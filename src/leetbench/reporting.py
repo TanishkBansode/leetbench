@@ -814,24 +814,32 @@ def _compare_memory_verdict(comparisons: list[ComparisonEntry]) -> str:
     if max_diff < 1024:
         return "Similar"
 
+    # Positive byte floor: never emit 0.0/inf ratios (a=0 or b=0 would make
+    # an even-count geometric mean sqrt(0 * inf) = nan, misreporting Similar).
     ratios: list[float] = []
     for a, b in pairs:
         if a <= 0 and b <= 0:
             continue
-        ratios.append(b / max(a, 1) if a > 0 else float("inf"))
+        ratio = max(b, 1) / max(a, 1)
+        if math.isfinite(ratio) and ratio > 0:
+            ratios.append(ratio)
     if not ratios:
         return "Similar"
 
-    ratios.sort()
-    mid = len(ratios) // 2
-    median_ratio = (
-        ratios[mid]
-        if len(ratios) % 2 == 1
-        else math.sqrt(ratios[mid - 1] * ratios[mid])
+    # Geometric median in log space, so no nan/inf (or overflow) can reach the
+    # comparison even if a ratio somehow slipped past the finite guard above.
+    log_ratios = sorted(math.log(r) for r in ratios)
+    mid = len(log_ratios) // 2
+    median_log_ratio = (
+        log_ratios[mid]
+        if len(log_ratios) % 2 == 1
+        else (log_ratios[mid - 1] + log_ratios[mid]) / 2.0
     )
-    if median_ratio >= 1.15:
+    if not math.isfinite(median_log_ratio):
+        return "Similar"
+    if median_log_ratio >= math.log(1.15):
         return "A uses less"
-    if median_ratio <= 1.0 / 1.15:
+    if median_log_ratio <= -math.log(1.15):
         return "B uses less"
     return "Similar"
 

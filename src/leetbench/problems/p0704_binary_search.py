@@ -20,18 +20,27 @@ def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[list[
         raise ValueError(f"n must be an integer >= 1 for binary-search, got {n!r}")
     validate_stratum(stratum)
 
-    nums = gen_unique_sorted_list(n, rng, stratum, low=-9999, high=9999)
+    # Official bounds span only 19_999 distinct values. Widen them
+    # symmetrically only when n exceeds official_max_n (10_000) so that
+    # --sizes overrides above the official maximum can still draw n
+    # unique values; at/below the official max the bounds are unchanged.
+    low, high = -9999, 9999
+    if n > 10_000:
+        bound = max(9999, n)
+        low, high = -bound, bound
+
+    nums = gen_unique_sorted_list(n, rng, stratum, low=low, high=high)
 
     if stratum == "adversarial" or rng.random() >= 0.75:
-        if nums[-1] < 9999:
+        if nums[-1] < high:
             target = nums[-1] + 1
-        elif nums[0] > -9999:
+        elif nums[0] > low:
             target = nums[0] - 1
         else:
             present = set(nums)
             target = nums[0]
-            if len(present) < 19_999:
-                for cand in range(-9999, 10_000):
+            if len(present) < high - low + 1:
+                for cand in range(low, high + 1):
                     if cand not in present:
                         target = cand
                         break

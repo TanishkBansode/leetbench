@@ -23,7 +23,7 @@ from leetbench.generators import (
 )
 from leetbench.models import ConfigValidationError
 from leetbench.problems.spec import _select_unordered_comparator
-from leetbench.structures import ListNode, TreeNode
+from leetbench.structures import ListNode
 
 _ALNUM: Final[str] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
@@ -142,42 +142,6 @@ def _gen_sorted_array_adversarial(n: int, rng: random.Random) -> list[int]:
     return gen_unique_sorted_list(n, rng, "adversarial", low=-max(10_000, n * 4), high=max(10_000, n * 4))
 
 
-def _gen_string_sorted(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "sorted")
-
-
-def _gen_string_reverse_sorted(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "reverse_sorted")
-
-
-def _gen_string_repeated(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "repeated")
-
-
-def _gen_string_degenerate(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "degenerate")
-
-
-def _gen_string_adversarial(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "adversarial")
-
-
-def _gen_string_exp_random(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "random", alphabet=_ALNUM)
-
-
-def _gen_string_exp_sorted(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "sorted", alphabet=_ALNUM)
-
-
-def _gen_string_exp_reverse_sorted(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "reverse_sorted", alphabet=_ALNUM)
-
-
-def _gen_string_exp_repeated(n: int, rng: random.Random) -> str:
-    return gen_string(n, rng, "repeated", alphabet=_ALNUM)
-
-
 def _gen_string_exp_degenerate(n: int, rng: random.Random) -> str:
     return "0" * n
 
@@ -186,184 +150,8 @@ def _gen_string_exp_adversarial(n: int, rng: random.Random) -> str:
     return "".join("a" if i % 2 == 0 else "B" for i in range(n))
 
 
-def _gen_string_list_random(n: int, rng: random.Random) -> list[str]:
-    return gen_string_list(n, rng, "random")
-
-
-def _gen_string_list_sorted(n: int, rng: random.Random) -> list[str]:
-    return gen_string_list(n, rng, "sorted")
-
-
-def _gen_string_list_reverse_sorted(n: int, rng: random.Random) -> list[str]:
-    return gen_string_list(n, rng, "reverse_sorted")
-
-
-def _gen_string_list_repeated(n: int, rng: random.Random) -> list[str]:
-    return gen_string_list(n, rng, "repeated")
-
-
-def _gen_string_list_degenerate(n: int, rng: random.Random) -> list[str]:
-    return gen_string_list(n, rng, "degenerate")
-
-
-def _gen_string_list_adversarial(n: int, rng: random.Random) -> list[str]:
-    return gen_string_list(n, rng, "adversarial")
-
-
-def _gen_parens_sorted(n: int, rng: random.Random) -> str:
-    return gen_parens_string(n, rng, "sorted")
-
-
-def _gen_parens_reverse_sorted(n: int, rng: random.Random) -> str:
-    return gen_parens_string(n, rng, "reverse_sorted")
-
-
-def _gen_parens_repeated(n: int, rng: random.Random) -> str:
-    return gen_parens_string(n, rng, "repeated")
-
-
-def _gen_parens_degenerate(n: int, rng: random.Random) -> str:
-    return gen_parens_string(n, rng, "degenerate")
-
-
-def _gen_parens_adversarial(n: int, rng: random.Random) -> str:
-    return gen_parens_string(n, rng, "adversarial")
-
-
-def _gen_intervals_sorted(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_intervals(n, rng, "sorted")
-
-
-def _gen_intervals_reverse_sorted(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_intervals(n, rng, "reverse_sorted")
-
-
-def _gen_intervals_repeated(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_intervals(n, rng, "repeated")
-
-
-def _gen_intervals_degenerate(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_intervals(n, rng, "degenerate")
-
-
-def _gen_intervals_adversarial(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_intervals(n, rng, "adversarial")
-
-
-def _gen_matrix_sorted(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_matrix(n, rng, "sorted")
-
-
-def _gen_matrix_reverse_sorted(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_matrix(n, rng, "reverse_sorted")
-
-
-def _gen_matrix_repeated(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_matrix(n, rng, "repeated")
-
-
-def _gen_matrix_degenerate(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_matrix(n, rng, "degenerate")
-
-
-def _gen_matrix_adversarial(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_matrix(n, rng, "adversarial")
-
-
-def _gen_char_grid_sorted(n: int, rng: random.Random) -> list[list[str]]:
-    return gen_char_grid(n, rng, "sorted")
-
-
-def _gen_char_grid_reverse_sorted(n: int, rng: random.Random) -> list[list[str]]:
-    return gen_char_grid(n, rng, "reverse_sorted")
-
-
-def _gen_char_grid_repeated(n: int, rng: random.Random) -> list[list[str]]:
-    return gen_char_grid(n, rng, "repeated")
-
-
-def _gen_char_grid_degenerate(n: int, rng: random.Random) -> list[list[str]]:
-    return gen_char_grid(n, rng, "degenerate")
-
-
-def _gen_char_grid_adversarial(n: int, rng: random.Random) -> list[list[str]]:
-    return gen_char_grid(n, rng, "adversarial")
-
-
-def _gen_linked_list_sorted(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "sorted")
-
-
-def _gen_linked_list_reverse_sorted(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "reverse_sorted")
-
-
-def _gen_linked_list_repeated(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "repeated")
-
-
-def _gen_linked_list_degenerate(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "degenerate")
-
-
-def _gen_linked_list_adversarial(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "adversarial")
-
-
 def _gen_linked_list_cycle_random(n: int, rng: random.Random) -> ListNode | None:
     return gen_linked_list(n, rng, "random", cycle=bool(rng.getrandbits(1)))
-
-
-def _gen_linked_list_cycle_sorted(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "sorted", cycle=False)
-
-
-def _gen_linked_list_cycle_reverse_sorted(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "reverse_sorted", cycle=True)
-
-
-def _gen_linked_list_cycle_repeated(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "repeated", cycle=True)
-
-
-def _gen_linked_list_cycle_degenerate(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "degenerate", cycle=False)
-
-
-def _gen_linked_list_cycle_adversarial(n: int, rng: random.Random) -> ListNode | None:
-    return gen_linked_list(n, rng, "adversarial", cycle=True)
-
-
-def _gen_tree_reverse_sorted(n: int, rng: random.Random) -> TreeNode | None:
-    return gen_binary_tree(n, rng, "reverse_sorted")
-
-
-def _gen_tree_repeated(n: int, rng: random.Random) -> TreeNode | None:
-    return gen_binary_tree(n, rng, "repeated")
-
-
-def _gen_tree_degenerate(n: int, rng: random.Random) -> TreeNode | None:
-    return gen_binary_tree(n, rng, "degenerate")
-
-
-def _gen_tree_adversarial(n: int, rng: random.Random) -> TreeNode | None:
-    return gen_binary_tree(n, rng, "adversarial")
-
-
-def _gen_bst_reverse_sorted(n: int, rng: random.Random) -> TreeNode | None:
-    return gen_bst(n, rng, "reverse_sorted")
-
-
-def _gen_bst_repeated(n: int, rng: random.Random) -> TreeNode | None:
-    return gen_bst(n, rng, "repeated")
-
-
-def _gen_bst_degenerate(n: int, rng: random.Random) -> TreeNode | None:
-    return gen_bst(n, rng, "degenerate")
-
-
-def _gen_bst_adversarial(n: int, rng: random.Random) -> TreeNode | None:
-    return gen_bst(n, rng, "adversarial")
 
 
 def _gen_graph_dag_random(n: int, rng: random.Random) -> tuple[int, list[list[int]]]:
@@ -388,26 +176,6 @@ def _gen_graph_dag_degenerate(n: int, rng: random.Random) -> tuple[int, list[lis
 
 def _gen_graph_dag_adversarial(n: int, rng: random.Random) -> tuple[int, list[list[int]]]:
     return (n, gen_dag_edges(n, rng, "adversarial"))
-
-
-def _gen_graph_adj_sorted(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_graph(n, rng, "sorted")
-
-
-def _gen_graph_adj_reverse_sorted(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_graph(n, rng, "reverse_sorted")
-
-
-def _gen_graph_adj_repeated(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_graph(n, rng, "repeated")
-
-
-def _gen_graph_adj_degenerate(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_graph(n, rng, "degenerate")
-
-
-def _gen_graph_adj_adversarial(n: int, rng: random.Random) -> list[list[int]]:
-    return gen_graph(n, rng, "adversarial")
 
 
 # ---------------------------------------------------------------------------
@@ -631,91 +399,147 @@ _TEMPLATE_STRATA: Final[dict[str, tuple[Stratum, ...]]] = {
     ),
     "string": (
         Stratum("random", "string.lowercase"),
-        Stratum("sorted", _gen_string_sorted),
-        Stratum("reverse_sorted", _gen_string_reverse_sorted),
-        Stratum("repeated", _gen_string_repeated),
-        Stratum("degenerate", _gen_string_degenerate),
-        Stratum("adversarial", _gen_string_adversarial),
+        Stratum("sorted", gen_string, kwargs={"stratum": "sorted"}),
+        Stratum("reverse_sorted", gen_string, kwargs={"stratum": "reverse_sorted"}),
+        Stratum("repeated", gen_string, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_string, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_string, kwargs={"stratum": "adversarial"}),
     ),
     "string-exp": (
-        Stratum("random", _gen_string_exp_random),
-        Stratum("sorted", _gen_string_exp_sorted),
-        Stratum("reverse_sorted", _gen_string_exp_reverse_sorted),
-        Stratum("repeated", _gen_string_exp_repeated),
+        Stratum(
+            "random",
+            gen_string,
+            kwargs={"stratum": "random", "alphabet": _ALNUM},
+        ),
+        Stratum(
+            "sorted",
+            gen_string,
+            kwargs={"stratum": "sorted", "alphabet": _ALNUM},
+        ),
+        Stratum(
+            "reverse_sorted",
+            gen_string,
+            kwargs={"stratum": "reverse_sorted", "alphabet": _ALNUM},
+        ),
+        Stratum(
+            "repeated",
+            gen_string,
+            kwargs={"stratum": "repeated", "alphabet": _ALNUM},
+        ),
         Stratum("degenerate", _gen_string_exp_degenerate),
         Stratum("adversarial", _gen_string_exp_adversarial),
     ),
     "string-list": (
-        Stratum("random", _gen_string_list_random),
-        Stratum("sorted", _gen_string_list_sorted),
-        Stratum("reverse_sorted", _gen_string_list_reverse_sorted),
-        Stratum("repeated", _gen_string_list_repeated),
-        Stratum("degenerate", _gen_string_list_degenerate),
-        Stratum("adversarial", _gen_string_list_adversarial),
+        Stratum("random", gen_string_list, kwargs={"stratum": "random"}),
+        Stratum("sorted", gen_string_list, kwargs={"stratum": "sorted"}),
+        Stratum(
+            "reverse_sorted",
+            gen_string_list,
+            kwargs={"stratum": "reverse_sorted"},
+        ),
+        Stratum("repeated", gen_string_list, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_string_list, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_string_list, kwargs={"stratum": "adversarial"}),
     ),
     "parens": (
         Stratum("random", "string.parens"),
-        Stratum("sorted", _gen_parens_sorted),
-        Stratum("reverse_sorted", _gen_parens_reverse_sorted),
-        Stratum("repeated", _gen_parens_repeated),
-        Stratum("degenerate", _gen_parens_degenerate),
-        Stratum("adversarial", _gen_parens_adversarial),
+        Stratum("sorted", gen_parens_string, kwargs={"stratum": "sorted"}),
+        Stratum(
+            "reverse_sorted",
+            gen_parens_string,
+            kwargs={"stratum": "reverse_sorted"},
+        ),
+        Stratum("repeated", gen_parens_string, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_parens_string, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_parens_string, kwargs={"stratum": "adversarial"}),
     ),
     "intervals": (
         Stratum("random", "intervals.random"),
-        Stratum("sorted", _gen_intervals_sorted),
-        Stratum("reverse_sorted", _gen_intervals_reverse_sorted),
-        Stratum("repeated", _gen_intervals_repeated),
-        Stratum("degenerate", _gen_intervals_degenerate),
-        Stratum("adversarial", _gen_intervals_adversarial),
+        Stratum("sorted", gen_intervals, kwargs={"stratum": "sorted"}),
+        Stratum(
+            "reverse_sorted",
+            gen_intervals,
+            kwargs={"stratum": "reverse_sorted"},
+        ),
+        Stratum("repeated", gen_intervals, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_intervals, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_intervals, kwargs={"stratum": "adversarial"}),
     ),
     "matrix": (
         Stratum("random", "matrix.random"),
-        Stratum("sorted", _gen_matrix_sorted),
-        Stratum("reverse_sorted", _gen_matrix_reverse_sorted),
-        Stratum("repeated", _gen_matrix_repeated),
-        Stratum("degenerate", _gen_matrix_degenerate),
-        Stratum("adversarial", _gen_matrix_adversarial),
+        Stratum("sorted", gen_matrix, kwargs={"stratum": "sorted"}),
+        Stratum("reverse_sorted", gen_matrix, kwargs={"stratum": "reverse_sorted"}),
+        Stratum("repeated", gen_matrix, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_matrix, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_matrix, kwargs={"stratum": "adversarial"}),
     ),
     "char-grid": (
         Stratum("random", "char_grid.random"),
-        Stratum("sorted", _gen_char_grid_sorted),
-        Stratum("reverse_sorted", _gen_char_grid_reverse_sorted),
-        Stratum("repeated", _gen_char_grid_repeated),
-        Stratum("degenerate", _gen_char_grid_degenerate),
-        Stratum("adversarial", _gen_char_grid_adversarial),
+        Stratum("sorted", gen_char_grid, kwargs={"stratum": "sorted"}),
+        Stratum(
+            "reverse_sorted",
+            gen_char_grid,
+            kwargs={"stratum": "reverse_sorted"},
+        ),
+        Stratum("repeated", gen_char_grid, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_char_grid, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_char_grid, kwargs={"stratum": "adversarial"}),
     ),
     "linked-list": (
         Stratum("random", "linked_list.random"),
-        Stratum("sorted", _gen_linked_list_sorted),
-        Stratum("reverse_sorted", _gen_linked_list_reverse_sorted),
-        Stratum("repeated", _gen_linked_list_repeated),
-        Stratum("degenerate", _gen_linked_list_degenerate),
-        Stratum("adversarial", _gen_linked_list_adversarial),
+        Stratum("sorted", gen_linked_list, kwargs={"stratum": "sorted"}),
+        Stratum(
+            "reverse_sorted",
+            gen_linked_list,
+            kwargs={"stratum": "reverse_sorted"},
+        ),
+        Stratum("repeated", gen_linked_list, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_linked_list, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_linked_list, kwargs={"stratum": "adversarial"}),
     ),
     "linked-list-cycle": (
         Stratum("random", _gen_linked_list_cycle_random),
-        Stratum("sorted", _gen_linked_list_cycle_sorted),
-        Stratum("reverse_sorted", _gen_linked_list_cycle_reverse_sorted),
-        Stratum("repeated", _gen_linked_list_cycle_repeated),
-        Stratum("degenerate", _gen_linked_list_cycle_degenerate),
-        Stratum("adversarial", _gen_linked_list_cycle_adversarial),
+        Stratum(
+            "sorted",
+            gen_linked_list,
+            kwargs={"stratum": "sorted", "cycle": False},
+        ),
+        Stratum(
+            "reverse_sorted",
+            gen_linked_list,
+            kwargs={"stratum": "reverse_sorted", "cycle": True},
+        ),
+        Stratum(
+            "repeated",
+            gen_linked_list,
+            kwargs={"stratum": "repeated", "cycle": True},
+        ),
+        Stratum(
+            "degenerate",
+            gen_linked_list,
+            kwargs={"stratum": "degenerate", "cycle": False},
+        ),
+        Stratum(
+            "adversarial",
+            gen_linked_list,
+            kwargs={"stratum": "adversarial", "cycle": True},
+        ),
     ),
     "tree": (
         Stratum("random", "binary_tree.random"),
         Stratum("sorted", "binary_tree.skewed"),
-        Stratum("reverse_sorted", _gen_tree_reverse_sorted),
-        Stratum("repeated", _gen_tree_repeated),
-        Stratum("degenerate", _gen_tree_degenerate),
-        Stratum("adversarial", _gen_tree_adversarial),
+        Stratum("reverse_sorted", gen_binary_tree, kwargs={"stratum": "reverse_sorted"}),
+        Stratum("repeated", gen_binary_tree, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_binary_tree, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_binary_tree, kwargs={"stratum": "adversarial"}),
     ),
     "bst": (
         Stratum("random", "bst.random"),
         Stratum("sorted", "bst.skewed"),
-        Stratum("reverse_sorted", _gen_bst_reverse_sorted),
-        Stratum("repeated", _gen_bst_repeated),
-        Stratum("degenerate", _gen_bst_degenerate),
-        Stratum("adversarial", _gen_bst_adversarial),
+        Stratum("reverse_sorted", gen_bst, kwargs={"stratum": "reverse_sorted"}),
+        Stratum("repeated", gen_bst, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_bst, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_bst, kwargs={"stratum": "adversarial"}),
     ),
     "graph-dag": (
         Stratum("random", _gen_graph_dag_random),
@@ -727,11 +551,11 @@ _TEMPLATE_STRATA: Final[dict[str, tuple[Stratum, ...]]] = {
     ),
     "graph-adj": (
         Stratum("random", "graph.random"),
-        Stratum("sorted", _gen_graph_adj_sorted),
-        Stratum("reverse_sorted", _gen_graph_adj_reverse_sorted),
-        Stratum("repeated", _gen_graph_adj_repeated),
-        Stratum("degenerate", _gen_graph_adj_degenerate),
-        Stratum("adversarial", _gen_graph_adj_adversarial),
+        Stratum("sorted", gen_graph, kwargs={"stratum": "sorted"}),
+        Stratum("reverse_sorted", gen_graph, kwargs={"stratum": "reverse_sorted"}),
+        Stratum("repeated", gen_graph, kwargs={"stratum": "repeated"}),
+        Stratum("degenerate", gen_graph, kwargs={"stratum": "degenerate"}),
+        Stratum("adversarial", gen_graph, kwargs={"stratum": "adversarial"}),
     ),
 }
 

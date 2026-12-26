@@ -8,6 +8,7 @@ from typing import Any
 from leetbench.structures import (
     ListNode,
     TreeNode,
+    _HAS_NAN,
     _node_kind,
     linked_list_has_cycle,
     linked_list_to_list,
@@ -28,7 +29,7 @@ def _is_ascii_letter(ch: str) -> bool:
     return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
 
 
-def _canon_key(val: Any) -> tuple[Any, ...]:
+def _canon_key(val: Any) -> Any:
     """Iteratively convert arbitrary values into sortable, hashable canonical keys."""
     root_holder: list[Any] = [None]
     stack: list[tuple[Any, ...]] = [(0, val, root_holder, 0)]
@@ -69,30 +70,39 @@ def _canon_key(val: Any) -> tuple[Any, ...]:
         if isinstance(item, bool):
             dst[idx] = ("0_bool", int(item))
         elif isinstance(item, int):
-            dst[idx] = ("1_int", item)
+            dst[idx] = ("1_num", item)
         elif isinstance(item, float):
             if math.isnan(item):
-                dst[idx] = ("2_float_nan", id(item))
-            else:
-                dst[idx] = ("2_float", item)
+                return _HAS_NAN
+            # int/float share ("1_num", ...) like values_equal (bool stays
+            # separate above); hashing cannot apply float tolerance.
+            dst[idx] = ("1_num", item)
         elif isinstance(item, str):
             dst[idx] = ("3_str", item)
         elif isinstance(item, bytes):
             dst[idx] = ("4_bytes", item)
         elif item is None:
             dst[idx] = ("5_none", 0)
-        elif isinstance(item, (list, tuple)):
+        elif isinstance(item, (list, tuple, deque)):
             obj_id = id(item)
             if obj_id in active_depth:
                 dst[idx] = ("6_cycle", active_depth[obj_id])
                 continue
             active_depth[obj_id] = (depth, 0)
             depth += 1
-            tag = "6_list" if isinstance(item, list) else "7_tuple"
-            buf = [None] * len(item)
+            if isinstance(item, list):
+                tag = "6_list"
+                seq: Any = item
+            elif isinstance(item, tuple):
+                tag = "7_tuple"
+                seq = item
+            else:
+                tag = "7_deque"
+                seq = list(item)
+            buf = [None] * len(seq)
             stack.append((1, obj_id, tag, buf, dst, idx))
-            for i in range(len(item) - 1, -1, -1):
-                stack.append((0, item[i], buf, i))
+            for i in range(len(seq) - 1, -1, -1):
+                stack.append((0, seq[i], buf, i))
         elif isinstance(item, dict):
             obj_id = id(item)
             if obj_id in active_depth:
@@ -193,9 +203,13 @@ def compare_unordered_elements(
         return False
     if len(out_a) != len(out_b):
         return False
-    return Counter(_canon_key(x) for x in out_a) == Counter(
-        _canon_key(x) for x in out_b
-    )
+    keys_a = [_canon_key(x) for x in out_a]
+    if any(k is _HAS_NAN for k in keys_a):
+        return False
+    keys_b = [_canon_key(x) for x in out_b]
+    if any(k is _HAS_NAN for k in keys_b):
+        return False
+    return Counter(keys_a) == Counter(keys_b)
 
 
 def compare_unordered_lists_of_lists(
@@ -213,12 +227,18 @@ def compare_unordered_lists_of_lists(
     for sub in out_a:
         if not isinstance(sub, list):
             return False
-        groups_a.append(tuple(sorted(_canon_key(x) for x in sub)))
+        sub_keys = [_canon_key(x) for x in sub]
+        if any(k is _HAS_NAN for k in sub_keys):
+            return False
+        groups_a.append(tuple(sorted(sub_keys)))
     groups_b: list[tuple[Any, ...]] = []
     for sub in out_b:
         if not isinstance(sub, list):
             return False
-        groups_b.append(tuple(sorted(_canon_key(x) for x in sub)))
+        sub_keys = [_canon_key(x) for x in sub]
+        if any(k is _HAS_NAN for k in sub_keys):
+            return False
+        groups_b.append(tuple(sorted(sub_keys)))
     return Counter(groups_a) == Counter(groups_b)
 
 

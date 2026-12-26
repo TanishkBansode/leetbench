@@ -987,6 +987,93 @@ def _compute_overall_verdict(
     return ("inconclusive", None)
 
 
+_COMPLEXITY_RANK: Final[tuple[str, ...]] = (
+    "O(1)",
+    "O(log N)",
+    "O(sqrt N)",
+    "O(N)",
+    "O(N log N)",
+    "O(N log^2 N)",
+    "O(N sqrt N)",
+    "O(N^2)",
+    "O(N^3)",
+    "O(2^N)",
+    "O(N*2^N)",
+)
+
+
+def _space_scaling_conclusions(result: RunResult) -> list[str]:
+    """Empirical auxiliary-space notes from per-cell tracemalloc peaks.
+
+    A sub-1 KiB peak-to-peak delta is reported as O(1)-like without fitting;
+    otherwise the same WLS growth fitter used for runtime is applied to peak
+    bytes. Only conclusive fits produce a note (no noise on inconclusive data).
+    """
+    notes: list[str] = []
+    strata: dict[str, list[tuple[int, float]]] = {}
+    for m in result.measurements:
+        if m.memory.measured:
+            strata.setdefault(m.stratum, []).append((m.size, float(m.memory.peak_bytes)))
+    for stratum, points in strata.items():
+        points.sort(key=lambda p: p[0])
+        if len(points) < 3:
+            continue
+        peaks = [p[1] for p in points]
+        delta = max(peaks) - min(peaks)
+        if delta < 1024:
+            notes.append(
+                f"Auxiliary space ({stratum}): peak traced allocation stayed within "
+                f"{delta:,.0f} bytes across tested sizes (empirical O(1)-like; "
+                "tracemalloc heap bytes only, not process RSS)."
+            )
+            continue
+        fit = fit_complexity(points, stratum=stratum, bootstrap_iterations=0)
+        if not fit.is_inconclusive:
+            notes.append(
+                f"Auxiliary space ({stratum}): peak traced allocation scaled closest "
+                f"to {fit.classification} over tested sizes (empirical fit, "
+                "tracemalloc only, not process RSS)."
+            )
+    return notes
+
+
+def _opcode_divergence_conclusions(result: RunResult) -> list[str]:
+    """Flag strata where bytecode and wall-clock growth orders disagree.
+
+    Wall-clock growing faster than bytecode suggests C-speed delegation or
+    C-level work invisible to bytecode counting (e.g. sorted()/pop(0)); the
+    reverse suggests interpreter/bytecode overhead dominating wall time.
+    """
+    notes: list[str] = []
+    opcode_by_stratum = {sr.stratum: sr for sr in result.opcode_scaling}
+    for sc in result.scaling:
+        op = opcode_by_stratum.get(sc.stratum)
+        if op is None or sc.is_inconclusive or op.is_inconclusive:
+            continue
+        if sc.classification == op.classification:
+            continue
+        try:
+            wall_rank = _COMPLEXITY_RANK.index(sc.classification)
+            op_rank = _COMPLEXITY_RANK.index(op.classification)
+        except ValueError:
+            continue
+        if wall_rank > op_rank:
+            hint = (
+                "wall-clock growth exceeds Python bytecode growth, consistent with "
+                "C-speed delegation or C-level work invisible to bytecode counting"
+            )
+        else:
+            hint = (
+                "bytecode growth exceeds wall-clock growth, consistent with "
+                "interpreter overhead dominating measured time"
+            )
+        notes.append(
+            f"Opcode/wall-clock divergence ({sc.stratum}): bytecode scaled as "
+            f"{op.classification} while wall-clock scaled as {sc.classification} ({hint})."
+        )
+    return notes
+
+
 def _generate_run_conclusions(
     result: RunResult,
     *,
@@ -1042,6 +1129,9 @@ def _generate_run_conclusions(
                 f"over tested sizes {sc.sizes_used[0]}..{sc.sizes_used[-1]}"
                 f"{r2_part}{nrmse_part}. Empirical fit is not a formal proof."
             )
+
+    conclusions.extend(_space_scaling_conclusions(result))
+    conclusions.extend(_opcode_divergence_conclusions(result))
 
     warn_count = sum(1 for d in result.diagnostics if d.severity == "warning")
     info_count = sum(1 for d in result.diagnostics if d.severity == "info")

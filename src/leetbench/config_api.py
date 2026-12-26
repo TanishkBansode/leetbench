@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
+import math
 import random
 import sys
 import textwrap
@@ -113,6 +114,51 @@ def _validate_literal_value(val: Any) -> None:
     )
 
 
+def _float_literal(val: float) -> str:
+    # Mirror leetbench.datasets.spec._float_literal (private there, so not a
+    # shared import): repr(float("inf")) is bare ``inf``, undefined in the
+    # generated config module.
+    if math.isinf(val):
+        return "float('inf')" if val > 0 else "float('-inf')"
+    if math.isnan(val):
+        return "float('nan')"
+    return repr(val)
+
+
+def _literal_repr(val: Any) -> str:
+    """Serialize a validated basic literal to executable source.
+
+    Non-finite floats become ``float('inf')``/``float('-inf')``/``float('nan')``
+    recursively (``repr`` would emit bare ``inf``/``nan`` names)."""
+    if val is None or isinstance(val, (bool, int, str, bytes)):
+        return repr(val)
+    if isinstance(val, float):
+        return _float_literal(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_literal_repr(item) for item in val) + "]"
+    if isinstance(val, tuple):
+        if len(val) == 1:
+            return f"({_literal_repr(val[0])},)"
+        return "(" + ", ".join(_literal_repr(item) for item in val) + ")"
+    if isinstance(val, (set, frozenset)):
+        items = sorted(_literal_repr(item) for item in val)
+        if isinstance(val, frozenset):
+            return "frozenset({" + ", ".join(items) + "})" if items else "frozenset()"
+        return "{" + ", ".join(items) + "}" if items else "set()"
+    if isinstance(val, dict):
+        return (
+            "{"
+            + ", ".join(
+                f"{_literal_repr(k)}: {_literal_repr(v)}" for k, v in val.items()
+            )
+            + "}"
+        )
+    raise ConfigValidationError(
+        "Cannot serialize literal value into config.py: values must be basic "
+        f"literals, got {type(val).__name__}"
+    )
+
+
 def _validate_kwargs_dict(kwargs: dict[str, Any]) -> None:
     if not isinstance(kwargs, dict):
         raise ConfigValidationError("Stratum.kwargs must be a dict")
@@ -120,6 +166,13 @@ def _validate_kwargs_dict(kwargs: dict[str, Any]) -> None:
         if not isinstance(k, str) or not k.isidentifier():
             raise ConfigValidationError(
                 f"Stratum.kwargs keys must be valid identifier strings, got {k!r}"
+            )
+        if k in ("n", "rng"):
+            raise ConfigValidationError(
+                f"Stratum.kwargs key {k!r} is reserved and must not be provided: "
+                "generators are called as fn(n, rng, **kwargs), so passing "
+                f"{k!r} via kwargs would raise TypeError: got multiple values "
+                f"for argument {k!r}"
             )
         _validate_literal_value(v)
 
@@ -792,7 +845,9 @@ class BenchmarkConfig:
         lines.append(f"MIN_N = {self.min_n!r}")
         lines.append(f"OFFICIAL_MAX_N = {self.official_max_n!r}")
         if self.official_constraints is not None:
-            lines.append(f"OFFICIAL_CONSTRAINTS = {self.official_constraints!r}")
+            lines.append(
+                f"OFFICIAL_CONSTRAINTS = {_literal_repr(self.official_constraints)}"
+            )
         lines.append("")
 
         if inlined_blocks:
@@ -855,7 +910,7 @@ class BenchmarkConfig:
                     branch = "if" if idx == 0 else "elif"
                     fn_expr = stratum_aliases[st.name]
                     call_expr = (
-                        f"{fn_expr}(n, rng, **{st.kwargs!r})"
+                        f"{fn_expr}(n, rng, **{_literal_repr(st.kwargs)})"
                         if st.kwargs
                         else f"{fn_expr}(n, rng)"
                     )

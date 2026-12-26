@@ -1267,7 +1267,11 @@ def check_official_constraints(
         list1, list2 = inputs
         vals1 = linked_list_to_list(list1) if list1 is not None else []
         vals2 = linked_list_to_list(list2) if list2 is not None else []
-        assert len(vals1) <= 50 and len(vals2) <= 50
+        # Degenerate stratum intentionally puts all n nodes in one list
+        # (the other empty), so the per-list official cap of 50 is
+        # exceeded on that single list when n > 50.
+        _per_list_cap = 100 if stratum == "degenerate" else 50
+        assert len(vals1) <= _per_list_cap and len(vals2) <= _per_list_cap
         assert len(vals1) + len(vals2) == n
         assert 1 <= len(vals1) + len(vals2) <= 100
         for label, vals in (("list1", vals1), ("list2", vals2)):

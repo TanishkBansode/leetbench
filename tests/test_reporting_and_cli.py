@@ -1605,3 +1605,26 @@ class Solution:
     assert "Skipped (in-place '-> None' or no static cases)" in out_skip
     assert "STATIC HINTS" in out_skip
     assert "tracemalloc" in out_skip and "not a proof" in out_skip
+
+
+def test_compare_memory_verdict_zero_peak_bytes_use_positive_floor() -> None:
+    from leetbench.reporting import _compare_memory_verdict
+
+    def _entry(a: int, b: int) -> ComparisonEntry:
+        ts = TimingStats(
+            samples=1, median_ns=1.0, iqr_ns=0.0, q25_ns=1.0, q75_ns=1.0,
+            min_ns=1.0, max_ns=1.0, p95_ns=1.0, raw_ns=[1.0],
+        )
+        return ComparisonEntry(
+            size=1, stratum="random", stats_a=ts, stats_b=ts,
+            memory_a=MemoryStats(True, a, a, ""), memory_b=MemoryStats(True, b, b, ""),
+            speedup_a_over_b=1.0, faster="inconclusive",
+            statistically_meaningful=False, note="",
+        )
+
+    # Old code formed ratios [0.0, inf] here; sqrt(0*inf)=nan misreported Similar.
+    # Floored ratios are [1/5000, 10000/1], geometric mean ~1.41x.
+    assert _compare_memory_verdict([_entry(5000, 0), _entry(0, 10000)]) == "A uses less"
+    assert _compare_memory_verdict([_entry(5000, 0), _entry(0, 5000)]) == "Similar"
+    assert _compare_memory_verdict([_entry(0, 5000)]) == "A uses less"
+    assert _compare_memory_verdict([_entry(5000, 0)]) == "B uses less"

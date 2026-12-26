@@ -23,13 +23,9 @@ def generate(
     validate_stratum(stratum)
 
     if stratum == "degenerate":
-        if n <= 50:
-            n1, n2 = 0, n
-        elif n <= 100:
-            n1, n2 = n - 50, 50
-        else:
-            n1 = n // 2
-            n2 = n - n1
+        # Degenerate intent is one empty list, applied consistently at
+        # every n (no jump to a balanced split for larger n).
+        n1, n2 = 0, n
         vals1 = [-100] * n1
         vals2 = [-100] * n2
     else:

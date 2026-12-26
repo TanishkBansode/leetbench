@@ -25,8 +25,13 @@ def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[list[
         nums[n - 2] = a
         nums[n - 1] = b
     elif stratum == "reverse_sorted":
-        nums[0] = b
-        nums[1] = a
+        # Plant the pair at a randomized adjacent position in the tail
+        # half (not nums[0]/nums[1]) so a brute-force O(N^2) scan must
+        # work through most pairs and a hashmap scan reaches the pair
+        # only near the end, instead of exiting on the first comparison.
+        i = rng.randrange(n // 2, n - 1) if n > 2 else 0
+        nums[i] = a
+        nums[i + 1] = b
     else:
         i, j = sorted(rng.sample(range(n), 2))
         nums[i] = a

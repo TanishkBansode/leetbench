@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import hashlib
 import heapq
 import importlib
 import importlib.util
@@ -9,8 +10,8 @@ import inspect
 import math
 import random
 import sys
-import uuid
-from collections import Counter, defaultdict, deque
+import threading
+from collections import Counter, OrderedDict, defaultdict, deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Final, List, Optional, Sequence, Set, Tuple
 
@@ -145,6 +146,23 @@ def _inject_solution_prelude(module_dict: dict[str, Any]) -> None:
         module_dict.setdefault(key, val)
 
 
+# Bounded cache for _load_module: keyed by (resolved path, mtime_ns, size)
+# plus kind/inject_prelude (a file loaded as a solution gets a prelude, as a
+# config it does not). Repeat loads of the same file version reuse the module
+# (which stays registered in sys.modules, needed during exec for
+# dataclass/inspect.getsource); least-recently-used entries beyond the cap
+# are evicted from sys.modules so API loops cannot leak modules forever.
+_MODULE_CACHE_MAX_SIZE: Final = 32
+_MODULE_CACHE_LOCK = threading.RLock()
+_LoadModuleCacheKey = Tuple[str, int, int, str, bool]
+_MODULE_CACHE: OrderedDict[_LoadModuleCacheKey, Tuple[str, Any]] = OrderedDict()
+
+
+def _evict_cached_module(module_name: str, module: Any) -> None:
+    if sys.modules.get(module_name) is module:
+        sys.modules.pop(module_name, None)
+
+
 def _load_module(
     path: str | Path,
     *,
@@ -158,25 +176,65 @@ def _load_module(
     if not resolved.is_file():
         raise error_cls(f"{kind.capitalize()} path is not a file: {resolved}")
 
-    module_name = f"_leetbench_{kind}_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(module_name, resolved)
-    if spec is None or spec.loader is None:
-        raise error_cls(f"Could not create module spec for {kind} file: {resolved}")
+    with _MODULE_CACHE_LOCK:
+        try:
+            stat_result = resolved.stat()
+        except OSError as exc:
+            raise error_cls(
+                f"Could not stat {kind} file {resolved}: {type(exc).__name__}: {exc}"
+            ) from exc
+        key: _LoadModuleCacheKey = (
+            str(resolved),
+            stat_result.st_mtime_ns,
+            stat_result.st_size,
+            kind,
+            inject_prelude,
+        )
 
-    module = importlib.util.module_from_spec(spec)
-    if inject_prelude:
-        _inject_solution_prelude(module.__dict__)
+        # Drop stale versions of this file/kind so edits cannot accumulate.
+        for stale_key in [
+            k
+            for k in _MODULE_CACHE
+            if k != key and k[0] == key[0] and k[3:] == key[3:]
+        ]:
+            stale_name, stale_module = _MODULE_CACHE.pop(stale_key)
+            _evict_cached_module(stale_name, stale_module)
 
-    sys.modules[module_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        sys.modules.pop(module_name, None)
-        raise error_cls(
-            f"Failed to load {kind} file {resolved}: {type(exc).__name__}: {exc}"
-        ) from exc
+        cached = _MODULE_CACHE.get(key)
+        if cached is not None:
+            module_name, module = cached
+            _MODULE_CACHE.move_to_end(key)
+            if sys.modules.get(module_name) is not module:
+                sys.modules[module_name] = module
+            return resolved, module
 
-    return resolved, module
+        digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()[:16]
+        module_name = f"_leetbench_{kind}_{digest}"
+        spec = importlib.util.spec_from_file_location(module_name, resolved)
+        if spec is None or spec.loader is None:
+            raise error_cls(f"Could not create module spec for {kind} file: {resolved}")
+
+        module = importlib.util.module_from_spec(spec)
+        if inject_prelude:
+            _inject_solution_prelude(module.__dict__)
+
+        # Registered before exec: dataclass / inspect.getsource look the
+        # module up in sys.modules by __name__ while the file body runs.
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            _evict_cached_module(module_name, module)
+            raise error_cls(
+                f"Failed to load {kind} file {resolved}: {type(exc).__name__}: {exc}"
+            ) from exc
+
+        _MODULE_CACHE[key] = (module_name, module)
+        while len(_MODULE_CACHE) > _MODULE_CACHE_MAX_SIZE:
+            _, (evicted_name, evicted_module) = _MODULE_CACHE.popitem(last=False)
+            _evict_cached_module(evicted_name, evicted_module)
+
+        return resolved, module
 
 
 def _format_annotation(ann: Any) -> str:

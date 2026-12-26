@@ -29,9 +29,9 @@ _STORE_SET = 2
 _STORE_DEQUE_SLOT = 3
 _STORE_TUPLE_SLOT = 4
 _STORE_DICT_SLOT = 5
+_STORE_FROZENSET_SLOT = 6
 
 _TASK_CLONE = 0
-_TASK_FINALIZE_FROZENSET = 1
 
 _CMP_PAIR = 0
 _CMP_POP_ANCESTOR = 1
@@ -271,6 +271,7 @@ def clone_value(val: Any) -> Any:
     stack: list[tuple[Any, ...]] = [(_TASK_CLONE, val, _STORE_LIST, root_holder, 0)]
     pending_tuples: dict[int, list[Any]] = {}
     pending_deques: dict[int, list[Any]] = {}
+    pending_frozensets: dict[int, list[Any]] = {}
     pending_dict_entries: dict[int, list[Any]] = {}
 
     def _deliver(
@@ -301,6 +302,16 @@ def clone_value(val: Any) -> Any:
                 if entry[2] == 0:
                     dst_dq_done, buf, _ = pending_deques.pop(rt)
                     dst_dq_done.extend(buf)
+            elif rk == _STORE_FROZENSET_SLOT:
+                entry = pending_frozensets[rt]
+                entry[0][rkey] = rv
+                entry[1] -= 1
+                if entry[1] == 0:
+                    buf, _, waiters = pending_frozensets.pop(rt)
+                    fset = frozenset(buf)
+                    memo[rt] = fset
+                    for wk, wt, wkey in waiters:
+                        ready.append((wk, wt, wkey, fset))
             elif rk == _STORE_DICT_SLOT:
                 entry = pending_dict_entries[rt]
                 entry[rkey] = rv
@@ -314,13 +325,6 @@ def clone_value(val: Any) -> Any:
     while stack:
         task = stack.pop()
         op = task[0]
-
-        if op == _TASK_FINALIZE_FROZENSET:
-            _, src_id, buf, kind, target, key = task
-            fset = frozenset(buf)
-            memo[src_id] = fset
-            _deliver(kind, target, key, fset)
-            continue
 
         _, src, kind, target, key = task
         src_type = type(src)
@@ -337,9 +341,18 @@ def clone_value(val: Any) -> Any:
             pending_tuples[src_id][2].append((kind, target, key))
             continue
 
+        if src_id in pending_frozensets:
+            pending_frozensets[src_id][2].append((kind, target, key))
+            continue
+
         if src_type is list:
+            if set(map(type, src)) <= _PRIMITIVE_TYPES:
+                dst_list = list(src)
+                memo[src_id] = dst_list
+                _deliver(kind, target, key, dst_list)
+                continue
             n = len(src)
-            dst_list: list[Any] = [None] * n
+            dst_list = [None] * n
             memo[src_id] = dst_list
             _deliver(kind, target, key, dst_list)
             for i in range(n - 1, -1, -1):
@@ -356,12 +369,7 @@ def clone_value(val: Any) -> Any:
                 memo[src_id] = ()
                 _deliver(kind, target, key, ())
                 continue
-            all_prim = True
-            for item in src:
-                if type(item) not in _PRIMITIVE_TYPES:
-                    all_prim = False
-                    break
-            if all_prim:
+            if set(map(type, src)) <= _PRIMITIVE_TYPES:
                 dst_tup = tuple(src)
                 memo[src_id] = dst_tup
                 _deliver(kind, target, key, dst_tup)
@@ -402,7 +410,14 @@ def clone_value(val: Any) -> Any:
             continue
 
         if src_type is dict:
-            dst_dict: dict[Any, Any] = {}
+            if set(map(type, src)) <= _PRIMITIVE_TYPES and set(
+                map(type, src.values())
+            ) <= _PRIMITIVE_TYPES:
+                dst_dict = dict(src)
+                memo[src_id] = dst_dict
+                _deliver(kind, target, key, dst_dict)
+                continue
+            dst_dict = {}
             memo[src_id] = dst_dict
             _deliver(kind, target, key, dst_dict)
             for k, v in src.items():
@@ -447,12 +462,16 @@ def clone_value(val: Any) -> Any:
                 _deliver(kind, target, key, dst_fset)
                 continue
             buf = [None] * n
-            stack.append((_TASK_FINALIZE_FROZENSET, src_id, buf, kind, target, key))
+            rem = n
             for i, item in enumerate(src):
                 if type(item) in _PRIMITIVE_TYPES:
                     buf[i] = item
+                    rem -= 1
                 else:
-                    stack.append((_TASK_CLONE, item, _STORE_LIST, buf, i))
+                    stack.append(
+                        (_TASK_CLONE, item, _STORE_FROZENSET_SLOT, src_id, i)
+                    )
+            pending_frozensets[src_id] = [buf, rem, [(kind, target, key)]]
             continue
 
         node_kind = _node_kind(src)
@@ -483,6 +502,8 @@ def clone_value(val: Any) -> Any:
                     )
             continue
 
+        # deepcopy preserves subtypes like NamedTuple (type(src) is not tuple);
+        # values_equal treats them as plain tuples via isinstance.
         cloned_fallback = copy.deepcopy(src, memo)
         memo[src_id] = cloned_fallback
         _deliver(kind, target, key, cloned_fallback)
@@ -533,6 +554,8 @@ def _canonicalize_hashable(val: Any) -> Any:
             if math.isnan(val):
                 return _HAS_NAN
             return ("num", val)
+        if _contains_nan(val):
+            return _HAS_NAN
         return (t, val)
 
     out_holder: list[Any] = [None]
@@ -574,9 +597,60 @@ def _canonicalize_hashable(val: Any) -> Any:
                 return _HAS_NAN
             target_buf[target_idx] = ("num", item)
         else:
+            if _contains_nan(item):
+                return _HAS_NAN
             target_buf[target_idx] = (it, item)
 
     return out_holder[0]
+
+
+def _contains_nan(val: Any) -> bool:
+    """Cycle-safe scan for a float NaN reachable from val."""
+    seen: set[int] = set()
+    stack: list[Any] = [val]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if math.isnan(cur):
+                return True
+            continue
+        if isinstance(cur, complex):
+            if math.isnan(cur.real) or math.isnan(cur.imag):
+                return True
+            continue
+        if isinstance(cur, dict):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+            continue
+        if isinstance(cur, (list, tuple, set, frozenset, deque)):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur)
+            continue
+        if type(cur) in _PRIMITIVE_TYPES:
+            continue
+        oid = id(cur)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        attrs = getattr(cur, "__dict__", None)
+        if isinstance(attrs, dict):
+            stack.extend(attrs.values())
+        for slot in _iter_slots(type(cur)):
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            try:
+                if hasattr(cur, slot):
+                    stack.append(getattr(cur, slot))
+            except Exception:
+                continue
+    return False
 
 
 def values_equal(a: Any, b: Any) -> bool:
@@ -610,7 +684,18 @@ def values_equal(a: Any, b: Any) -> bool:
         if isinstance(cur_b, float) and math.isnan(cur_b):
             return False
         if cur_a is cur_b:
-            continue
+            if type(cur_a) in _PRIMITIVE_TYPES:
+                continue
+            if _contains_nan(cur_a):
+                return False
+            if isinstance(
+                cur_a, (list, tuple, dict, set, frozenset, deque)
+            ) or _node_kind(cur_a) is not None:
+                # Fall through so a contained NaN is seen (NaN != NaN even
+                # for the identical container); ancestors stop cycles.
+                pass
+            else:
+                continue
 
         if isinstance(
             cur_a, (int, float, str, bool, bytes, type(None))

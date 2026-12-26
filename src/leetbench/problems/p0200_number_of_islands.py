@@ -19,6 +19,21 @@ def generate(
             f"n must be an integer >= 1 for number-of-islands, got {n!r}"
         )
     validate_stratum(stratum)
+    if stratum == "adversarial":
+        # Serpentine single land component covering ~half the cells:
+        # alternate rows are fully land, joined by a single-cell
+        # connector in each intervening row (alternating ends). This
+        # intentionally exercises deep DFS/BFS traversal of one large
+        # component, unlike a checkerboard whose components are size 1.
+        rows = max(1, min(300, int(n**0.5)))
+        cols = max(1, min(300, (n + rows - 1) // rows))
+        grid = [["0"] * cols for _ in range(rows)]
+        for r in range(rows):
+            if r % 2 == 0:
+                grid[r] = ["1"] * cols
+            else:
+                grid[r][cols - 1 if (r // 2) % 2 == 0 else 0] = "1"
+        return (grid,)
     return (
         gen_char_grid(n, rng, stratum, chars=("0", "1"), fill_prob=0.45, max_dim=300),
     )

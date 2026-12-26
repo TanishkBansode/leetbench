@@ -22,19 +22,28 @@ def generate(n: int, rng: random.Random, stratum: str = "random") -> tuple[list[
         )
     validate_stratum(stratum)
 
-    nums = gen_rotated_sorted_list(n, rng, stratum, low=-10_000, high=10_000)
+    # Official bounds span only 20_001 distinct values. Widen them
+    # symmetrically only when n exceeds official_max_n (5000) so that
+    # --sizes overrides above the official maximum can still draw n
+    # unique values; at/below the official max the bounds are unchanged.
+    low, high = -10_000, 10_000
+    if n > 5000:
+        bound = max(10_000, n)
+        low, high = -bound, bound
+
+    nums = gen_rotated_sorted_list(n, rng, stratum, low=low, high=high)
 
     if stratum == "adversarial" or rng.random() >= 0.75:
         present = set(nums)
         target = nums[0]
         for _ in range(32):
-            cand = rng.randint(-10_000, 10_000)
+            cand = rng.randint(low, high)
             if cand not in present:
                 target = cand
                 break
         else:
-            if len(present) < 20_001:
-                for cand in range(-10_000, 10_001):
+            if len(present) < high - low + 1:
+                for cand in range(low, high + 1):
                     if cand not in present:
                         target = cand
                         break

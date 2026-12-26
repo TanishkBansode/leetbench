@@ -109,11 +109,17 @@ def get_cache_db_path() -> Path:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(
+    conn = sqlite3.connect(
         str(db_path),
         timeout=_SQLITE_TIMEOUT_S,
         isolation_level=None,
     )
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -247,14 +253,23 @@ def _ingest_jsonl_into_db(
         if force:
             conn.execute("DELETE FROM problems WHERE split = ?", (split,))
             conn.execute("DELETE FROM meta WHERE key = ?", (f"split_ready:{split}",))
+        # ON CONFLICT updates only the listed columns, so an existing
+        # inferred_schema_json is preserved implicitly (it is absent
+        # from both the INSERT column list and the UPDATE SET clause).
         conn.executemany(
             """
-            INSERT OR REPLACE INTO problems (
-                slug, question_id, split, starter_code, entry_point, test_code, inferred_schema_json
+            INSERT INTO problems (
+                slug, question_id, split, starter_code, entry_point, test_code
             )
-            VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT inferred_schema_json FROM problems WHERE slug = ?), NULL))
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+                question_id = excluded.question_id,
+                split = excluded.split,
+                starter_code = excluded.starter_code,
+                entry_point = excluded.entry_point,
+                test_code = excluded.test_code
             """,
-            [(*r, r[0]) for r in rows_to_insert],
+            rows_to_insert,
         )
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')",

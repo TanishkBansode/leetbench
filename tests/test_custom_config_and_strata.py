@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
+import math
 import random
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,10 @@ def _write_py(tmp_path: Path, name: str, code: str) -> Path:
 # Top-level helpers in tests/test_custom_config_and_strata.py for serialization tests
 def top_level_non_tuple_list(n: int, rng: random.Random) -> list[int]:
     return [rng.randint(1, 20) for _ in range(n)]
+
+
+def top_level_gen_capturing_kwargs(n: int, rng: random.Random, low: Any = None, high: Any = None, nested: Any = None) -> tuple[Any, Any, Any]:
+    return (low, high, nested)
 
 
 def top_level_two_sum_tuple(n: int, rng: random.Random) -> tuple[list[int], int]:
@@ -301,6 +306,10 @@ def test_stratum_and_benchmark_config_validation_errors() -> None:
         Stratum("bad_kw_key", generator="list.random", kwargs={"not-id": 1})
     with pytest.raises(ConfigValidationError):
         Stratum("bad_kw_val", generator="list.random", kwargs={"x": object()})
+    with pytest.raises(ConfigValidationError, match="reserved"):
+        Stratum("bad_kw_n", generator="list.random", kwargs={"n": 1})
+    with pytest.raises(ConfigValidationError, match="reserved"):
+        Stratum("bad_kw_rng", generator="list.random", kwargs={"rng": 1})
 
     with pytest.raises(ConfigValidationError):
         BenchmarkConfig.from_strata([])
@@ -324,6 +333,36 @@ def test_stratum_and_benchmark_config_validation_errors() -> None:
         preset_cfg.with_validate(lambda x: True)  # type: ignore[arg-type]
     with pytest.raises(ConfigValidationError):
         preset_cfg.with_compare_outputs(lambda a, b: True)  # type: ignore[arg-type]
+
+
+def test_benchmark_config_non_finite_kwargs_serialize_and_roundtrip(tmp_path: Path) -> None:
+    from leetbench.discovery import load_config
+
+    cfg = BenchmarkConfig.from_strata(
+        [
+            Stratum(
+                "cap",
+                top_level_gen_capturing_kwargs,
+                kwargs={
+                    "low": float("-inf"),
+                    "high": float("inf"),
+                    "nested": {
+                        "v": [float("nan"), (float("inf"),)],
+                        "s": {float("-inf")},
+                        "t": (1,),
+                    },
+                },
+            )
+        ],
+        sizes=[4],
+    )
+    src = cfg.to_config_py()
+    assert "float('inf')" in src and "float('-inf')" in src and "float('nan')" in src
+    loaded = load_config(_write_py(tmp_path, "gen_cfg.py", src))
+    low, high, nested = loaded.generate_fn(3, random.Random(1), "cap")
+    assert low == float("-inf") and high == float("inf")
+    assert math.isnan(nested["v"][0]) and nested["v"][1] == (float("inf"),)
+    assert nested["s"] == {float("-inf")} and nested["t"] == (1,)
 
 
 # ---------------------------------------------------------------------------

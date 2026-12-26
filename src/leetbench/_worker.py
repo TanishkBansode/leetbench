@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import cProfile
+import functools
 import gc
 import hashlib
 import inspect
@@ -16,6 +17,7 @@ import sys
 import time
 import traceback
 import tracemalloc
+import types
 from pathlib import Path
 from typing import Any, Final
 
@@ -37,6 +39,12 @@ from leetbench.structures import clone_value, safe_repr, values_equal
 _TARGET_BATCH_NS: Final[float] = 1_000_000.0
 _MAX_REPS: Final[int] = 512
 _MAX_PREP_NS_PER_SAMPLE: Final[float] = 25_000_000.0
+# Distinct instances (seeds 0..k-1) used only to calibrate inner reps. Timing
+# samples themselves reuse instance 0 (see _run_measure_single), but
+# calibration must not trust that single instance: it can be an early-exit
+# outlier (e.g. valid-parens failing on char 0) that is orders of magnitude
+# cheaper than typical instances at the same size.
+_CALIBRATION_PROBE_INSTANCES: Final[int] = 3
 
 
 def derive_case_seed(
@@ -225,6 +233,10 @@ class _WorkerRuntimeError(Exception):
         self.size = size
         self.stratum = stratum
         self.traceback_text = traceback_text
+
+
+class _MonitoringUnavailable(Exception):
+    """sys.monitoring opcode counting could not be set up (pre-execution)."""
 
 
 class _WorkerMismatchError(Exception):
@@ -467,6 +479,98 @@ def _compute_reps(est_call_ns: float, est_prep_ns: float) -> int:
     return max(1, min(raw_reps, _MAX_REPS, prep_cap))
 
 
+def _clear_method_caches(solution_cls: Any) -> None:
+    """Clear ``functools.cache``/``lru_cache`` caches on Solution methods.
+
+    A fresh ``Solution()`` per rep does not isolate class-level caches: the
+    cache key includes ``self``, so every instance is retained by the cache
+    forever, and a cached helper would silently turn later reps into dict
+    lookups. Clearing at sample boundaries (outside the timed region) keeps
+    both memory and timing honest.
+    """
+    cls = getattr(solution_cls, "solution_cls", solution_cls)
+    cleared: set[int] = set()
+    for klass in getattr(cls, "__mro__", (cls,)):
+        for attr in list(vars(klass).values()):
+            # Unwrap classmethod/staticmethod descriptors when present.
+            target = getattr(attr, "__func__", attr)
+            for candidate in (attr, target):
+                cache_clear = getattr(candidate, "cache_clear", None)
+                if callable(cache_clear) and id(candidate) not in cleared:
+                    cleared.add(id(candidate))
+                    try:
+                        cache_clear()
+                    except Exception:
+                        pass
+
+
+def _probe_mutates_input(
+    sol: LoadedSolution,
+    base_args: tuple[Any, ...],
+    *,
+    label: str,
+    size: int,
+    stratum: str,
+    status_path: Path,
+) -> bool:
+    """Return True if one fresh-instance call mutates its arguments.
+
+    Runs once per cell on a clone, outside any timer. The pristine snapshot
+    is compared with the post-call arguments, so aliased return values do
+    not matter. A comparison failure is treated conservatively as mutating
+    (clone per rep). Class-level method caches are cleared afterwards so
+    the probe cannot warm caches for the timed samples.
+    """
+    _write_status(status_path, label, size, stratum)
+    pristine = clone_value(base_args)
+    call_args = clone_value(base_args)
+    try:
+        instance = sol.solution_cls()
+        fn = getattr(instance, sol.info.method_name)
+        fn(*call_args)
+    except Exception as exc:
+        raise _WorkerRuntimeError(
+            solution_label=label,
+            size=size,
+            stratum=stratum,
+            message=f"Runtime error in {label} (size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}",
+            traceback_text=traceback.format_exc(),
+        ) from exc
+    finally:
+        _clear_method_caches(sol.solution_cls)
+    try:
+        return not values_equal(pristine, call_args)
+    except Exception:
+        return True
+
+
+def _build_probe_args(
+    config: LoadedConfig,
+    size: int,
+    stratum: str,
+    seed: int,
+    solutions: list[SolutionInfo],
+    status_path: Path,
+    base_args_0: tuple[Any, ...],
+    samples: int,
+) -> list[tuple[Any, ...]]:
+    """Instance pool for calibration only (seeds 0..k-1, k <= samples)."""
+    n_probes = min(_CALIBRATION_PROBE_INSTANCES, max(1, samples))
+    probes = [base_args_0]
+    for idx in range(1, n_probes):
+        probes.append(
+            _generate_case_args(
+                config,
+                size,
+                stratum,
+                derive_case_seed(seed, size, stratum, idx),
+                solutions,
+                status_path,
+            )
+        )
+    return probes
+
+
 def _probe_once(
     sol: LoadedSolution,
     base_args: tuple[Any, ...],
@@ -529,6 +633,111 @@ def _calibrate_reps(
     return reps, est_call_ns, est_prep_ns
 
 
+def _calibrate_reps_for_instances(
+    sol: LoadedSolution,
+    probe_args_list: list[tuple[Any, ...]],
+    *,
+    warmup: int,
+    label: str,
+    size: int,
+    stratum: str,
+    status_path: Path,
+) -> tuple[int, float, float]:
+    """Calibrate reps from the median per-call time across probe instances.
+
+    Each probe instance is timed ``max(warmup, 1)`` times; the median over
+    all probes (instances x repetitions) is robust to one atypical instance
+    in either direction, unlike calibrating on instance 0 alone.
+    """
+    _write_status(status_path, label, size, stratum)
+    n_probe = max(warmup, 1)
+    prep_samples: list[float] = []
+    call_samples: list[float] = []
+    for probe_args in probe_args_list:
+        for _ in range(n_probe):
+            prep_ns, call_ns = _probe_once(
+                sol,
+                probe_args,
+                label=label,
+                size=size,
+                stratum=stratum,
+                status_path=status_path,
+            )
+            prep_samples.append(prep_ns)
+            call_samples.append(call_ns)
+    est_call_ns = float(statistics.median(call_samples))
+    est_prep_ns = float(statistics.median(prep_samples))
+    reps = _compute_reps(est_call_ns, est_prep_ns)
+    return reps, est_call_ns, est_prep_ns
+
+
+def _calibrate_pair_reps(
+    sol_a: LoadedSolution,
+    sol_b: LoadedSolution,
+    probe_args_list: list[tuple[Any, ...]],
+    *,
+    warmup: int,
+    size: int,
+    stratum: str,
+    status_path: Path,
+) -> tuple[int, int]:
+    """Pair calibration across probe instances, alternating A/B order.
+
+    The prep estimate stays the per-call clone+construct median even when
+    inner reps later reuse one clone: it is a conservative upper bound for
+    the reusable case, so the prep cap remains safe in both branches.
+    """
+    n_probe = max(warmup, 1)
+    prep_a_samples: list[float] = []
+    call_a_samples: list[float] = []
+    prep_b_samples: list[float] = []
+    call_b_samples: list[float] = []
+    probe_idx = 0
+    for probe_args in probe_args_list:
+        for _ in range(n_probe):
+            order = ("A", "B") if (probe_idx % 2 == 0) else ("B", "A")
+            probe_idx += 1
+            for label_code in order:
+                if label_code == "A":
+                    prep_ns, call_ns = _probe_once(
+                        sol_a,
+                        probe_args,
+                        label="solution_a",
+                        size=size,
+                        stratum=stratum,
+                        status_path=status_path,
+                    )
+                    prep_a_samples.append(prep_ns)
+                    call_a_samples.append(call_ns)
+                else:
+                    prep_ns, call_ns = _probe_once(
+                        sol_b,
+                        probe_args,
+                        label="solution_b",
+                        size=size,
+                        stratum=stratum,
+                        status_path=status_path,
+                    )
+                    prep_b_samples.append(prep_ns)
+                    call_b_samples.append(call_ns)
+
+    est_a_ns = float(statistics.median(call_a_samples))
+    est_prep_a_ns = float(statistics.median(prep_a_samples))
+    est_b_ns = float(statistics.median(call_b_samples))
+    est_prep_b_ns = float(statistics.median(prep_b_samples))
+
+    if 0.5 <= (est_a_ns / max(est_b_ns, 1.0)) <= 2.0:
+        shared_reps = _compute_reps(
+            max(est_a_ns, est_b_ns),
+            max(est_prep_a_ns, est_prep_b_ns),
+        )
+        return shared_reps, shared_reps
+    return (
+        _compute_reps(est_a_ns, est_prep_a_ns),
+        _compute_reps(est_b_ns, est_prep_b_ns),
+    )
+
+
 def _time_batched_sample(
     sol: LoadedSolution,
     sample_args: tuple[Any, ...],
@@ -538,10 +747,21 @@ def _time_batched_sample(
     size: int,
     stratum: str,
     status_path: Path,
+    reuse_args: bool = False,
 ) -> float:
+    """Time one batched sample (total / reps), fresh Solution per rep.
+
+    ``reuse_args`` may only be set when the mutation probe proved this
+    solution does not mutate this instance; then every rep shares one clone
+    instead of paying a clone per rep. Mutating solutions always receive a
+    fresh clone per rep.
+    """
     _write_status(status_path, label, size, stratum)
     try:
-        batches = [clone_value(sample_args) for _ in range(reps)]
+        if reuse_args:
+            batches = [clone_value(sample_args)] * reps
+        else:
+            batches = [clone_value(sample_args) for _ in range(reps)]
         instances = [sol.solution_cls() for _ in range(reps)]
         methods = [getattr(inst, sol.info.method_name) for inst in instances]
     except Exception as exc:
@@ -592,36 +812,53 @@ def _run_measure_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
         config, size, stratum, case_seed_0, [sol.info], status_path
     )
 
-    reps, _, _ = _calibrate_reps(
+    # Calibration probes span up to 3 instances (seeds 0..2); timing samples
+    # below deliberately reuse instance 0. Tradeoff: sample spread then
+    # measures hardware/OS jitter on a fixed instance -- which is what the
+    # analysis IQR noise guard is meant to detect -- instead of conflating
+    # it with input-instance variance (early-exit inputs can differ by
+    # >1000x at one size). Instance diversity is still exercised across
+    # sizes/strata (new seed 0 per cell), by validation cases, and by the
+    # calibration probes. Memoization carryover is prevented by fresh
+    # Solution objects per rep, cache clearing between samples, and fresh
+    # clones per rep (or one shared clone only for proven non-mutators).
+    mutates_input = _probe_mutates_input(
         sol,
         base_args_0,
+        label=label,
+        size=size,
+        stratum=stratum,
+        status_path=status_path,
+    )
+    probe_args_list = _build_probe_args(
+        config, size, stratum, seed, [sol.info], status_path, base_args_0, samples
+    )
+    reps, _, _ = _calibrate_reps_for_instances(
+        sol,
+        probe_args_list,
         warmup=warmup,
         label=label,
         size=size,
         stratum=stratum,
         status_path=status_path,
     )
+    _clear_method_caches(sol.solution_cls)
 
     raw_ns: list[float] = []
-    for s in range(samples):
-        if s == 0:
-            sample_args = base_args_0
-        else:
-            case_seed = derive_case_seed(seed, size, stratum, s)
-            sample_args = _generate_case_args(
-                config, size, stratum, case_seed, [sol.info], status_path
-            )
+    for _s in range(samples):
         raw_ns.append(
             _time_batched_sample(
                 sol,
-                sample_args,
+                base_args_0,
                 reps,
                 label=label,
                 size=size,
                 stratum=stratum,
                 status_path=status_path,
+                reuse_args=not mutates_input,
             )
         )
+        _clear_method_caches(sol.solution_cls)
 
     current_bytes, peak_bytes = _measure_memory_single(
         sol,
@@ -671,7 +908,7 @@ def _run_opcodes_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
         code_cache[code] = matched
         return matched
 
-    def _trace_once() -> int:
+    def _trace_once_settrace() -> int:
         _write_status(status_path, label, size, stratum)
         try:
             instance = sol.solution_cls()
@@ -711,11 +948,189 @@ def _run_opcodes_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
                 traceback_text=traceback.format_exc(),
             ) from exc
 
-    # Priming pass for CPython 3.12+ lazy f_trace_opcodes / monitoring initialization,
-    # followed by two measured passes to verify determinism.
-    _ = _trace_once()
-    run1 = _trace_once()
-    run2 = _trace_once()
+    def _trace_once_monitoring() -> int:
+        """One opcode-counted pass via sys.monitoring (PEP 669, 3.12+).
+
+        Local INSTRUCTION events exist per code object, so completeness
+        depends on discovering every solution-file code object that may
+        execute: the root method's nested-code tree, all callables defined
+        in the solution module/class (covers helpers handed to C code as
+        callbacks, e.g. ``sorted(..., key=helper)``, where no monitored
+        CALL ever fires), and callees discovered at CALL time. Setup
+        failures raise _MonitoringUnavailable before the solution runs so
+        the caller can fall back to settrace without re-executing it.
+        """
+        _write_status(status_path, label, size, stratum)
+        try:
+            instance = sol.solution_cls()
+            fn = getattr(instance, sol.info.method_name)
+            call_args = clone_value(base_args)
+        except Exception as exc:
+            raise _WorkerRuntimeError(
+                solution_label=label,
+                size=size,
+                stratum=stratum,
+                message=(
+                    f"Opcode pass failed in {label} "
+                    f"(size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}"
+                ),
+                traceback_text=traceback.format_exc(),
+            ) from exc
+        root_fn = getattr(fn, "__func__", fn)
+        root_code = getattr(root_fn, "__code__", None)
+        monitoring = getattr(sys, "monitoring", None)
+        if root_code is None or monitoring is None:
+            raise _MonitoringUnavailable("no code object or sys.monitoring")
+
+        events_instruction = monitoring.events.INSTRUCTION
+        events_call = monitoring.events.CALL
+        tool: int | None = None
+        registered: set[Any] = set()
+        mon_order: list[str | None] = [None]
+        mon_count = 0
+
+        def _set_local(code: Any, mask: int) -> None:
+            # set_local_events argument order differs across 3.12+ releases;
+            # the wrong order raises TypeError, so probe once and remember.
+            if mon_order[0] == "tool_first":
+                monitoring.set_local_events(tool, code, mask)
+            elif mon_order[0] == "code_first":
+                monitoring.set_local_events(code, tool, mask)
+            else:
+                try:
+                    monitoring.set_local_events(tool, code, mask)
+                    mon_order[0] = "tool_first"
+                except Exception:
+                    monitoring.set_local_events(code, tool, mask)
+                    mon_order[0] = "code_first"
+
+        def _code_of_callable(obj: Any, depth: int = 0) -> Any:
+            if obj is None or depth > 4:
+                return None
+            if isinstance(obj, types.MethodType):
+                return _code_of_callable(obj.__func__, depth + 1)
+            if isinstance(obj, (classmethod, staticmethod)):
+                return _code_of_callable(obj.__func__, depth + 1)
+            if isinstance(obj, functools.partial):
+                return _code_of_callable(obj.func, depth + 1)
+            code = getattr(obj, "__code__", None)
+            if code is not None:
+                return code
+            if isinstance(obj, type):
+                return _code_of_callable(obj.__init__, depth + 1)
+            call_method = getattr(type(obj), "__call__", None)
+            return _code_of_callable(call_method, depth + 1)
+
+        def _register_tree(code: Any) -> None:
+            stack = [code]
+            while stack:
+                current = stack.pop()
+                if current in registered or not _is_solution_code(current):
+                    continue
+                _set_local(current, events_instruction | events_call)
+                registered.add(current)
+                for const in current.co_consts:
+                    if isinstance(const, types.CodeType):
+                        stack.append(const)
+
+        def _register_callable(obj: Any) -> None:
+            code = _code_of_callable(obj)
+            if code is not None and _is_solution_code(code):
+                _register_tree(code)
+
+        def _on_instruction(code: Any, offset: Any, *rest: Any) -> None:
+            nonlocal mon_count
+            mon_count += 1
+
+        def _on_call(code: Any, offset: Any, callable_obj: Any = None, *rest: Any) -> None:
+            try:
+                _register_callable(callable_obj)
+            except Exception:
+                pass
+
+        def _cleanup() -> None:
+            if tool is None:
+                return
+            for code in list(registered):
+                try:
+                    _set_local(code, 0)
+                except Exception:
+                    pass
+            for event in (events_instruction, events_call):
+                try:
+                    monitoring.register_callback(tool, event, None)
+                except Exception:
+                    pass
+            try:
+                monitoring.free_tool_id(tool)
+            except Exception:
+                pass
+
+        try:
+            tool = next(
+                (cand for cand in range(6) if monitoring.get_tool(cand) is None),
+                None,
+            )
+            if tool is None:
+                raise _MonitoringUnavailable("no free sys.monitoring tool id")
+            monitoring.use_tool_id(tool, "leetbench-opcodes")
+            monitoring.register_callback(tool, events_instruction, _on_instruction)
+            monitoring.register_callback(tool, events_call, _on_call)
+            _register_tree(root_code)
+            # Module-level helpers and Solution methods, including helpers
+            # invoked only as C-code callbacks (no monitored CALL fires).
+            module_globals = getattr(root_fn, "__globals__", None) or {}
+            root_module = getattr(root_fn, "__module__", None)
+            for value in list(module_globals.values()):
+                _register_callable(value)
+                if isinstance(value, type) and getattr(value, "__module__", None) == root_module:
+                    for member in list(vars(value).values()):
+                        _register_callable(member)
+            for klass in getattr(sol.solution_cls, "__mro__", (sol.solution_cls,)):
+                for member in list(vars(klass).values()):
+                    _register_callable(member)
+        except _MonitoringUnavailable:
+            _cleanup()
+            raise
+        except Exception as exc:
+            _cleanup()
+            raise _MonitoringUnavailable(str(exc)) from exc
+
+        try:
+            fn(*call_args)
+        except Exception as exc:
+            raise _WorkerRuntimeError(
+                solution_label=label,
+                size=size,
+                stratum=stratum,
+                message=(
+                    f"Opcode pass failed in {label} "
+                    f"(size={size}, stratum={stratum!r}): {type(exc).__name__}: {exc}"
+                ),
+                traceback_text=traceback.format_exc(),
+            ) from exc
+        finally:
+            _cleanup()
+        return mon_count
+
+    if sys.version_info >= (3, 12) and hasattr(sys, "monitoring"):
+        try:
+            # Monitoring needs no priming pass: two agreement passes only,
+            # cutting opcode-pass executions from 3 to 2.
+            run1 = _trace_once_monitoring()
+            run2 = _trace_once_monitoring()
+        except _MonitoringUnavailable:
+            # settrace fallback: priming + measured passes.
+            _ = _trace_once_settrace()
+            run1 = _trace_once_settrace()
+            run2 = _trace_once_settrace()
+    else:
+        # Priming pass for CPython 3.12+ lazy f_trace_opcodes initialization:
+        # the first settrace pass in a fresh process undercounts (verified
+        # on 3.14), so it must precede the two measured agreement passes.
+        _ = _trace_once_settrace()
+        run1 = _trace_once_settrace()
+        run2 = _trace_once_settrace()
     agreed = run1 == run2
     return {
         "ok": True,
@@ -963,90 +1378,82 @@ def _run_compare_pair(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
         config, size, stratum, case_seed_0, [sol_a.info, sol_b.info], status_path
     )
 
-    n_probe = max(warmup, 1)
-    prep_a_samples: list[float] = []
-    call_a_samples: list[float] = []
-    prep_b_samples: list[float] = []
-    call_b_samples: list[float] = []
-
-    for p_idx in range(n_probe):
-        order = ("A", "B") if (p_idx % 2 == 0) else ("B", "A")
-        for label_code in order:
-            if label_code == "A":
-                prep_ns, call_ns = _probe_once(
-                    sol_a,
-                    base_args_0,
-                    label="solution_a",
-                    size=size,
-                    stratum=stratum,
-                    status_path=status_path,
-                )
-                prep_a_samples.append(prep_ns)
-                call_a_samples.append(call_ns)
-            else:
-                prep_ns, call_ns = _probe_once(
-                    sol_b,
-                    base_args_0,
-                    label="solution_b",
-                    size=size,
-                    stratum=stratum,
-                    status_path=status_path,
-                )
-                prep_b_samples.append(prep_ns)
-                call_b_samples.append(call_ns)
-
-    est_a_ns = float(statistics.median(call_a_samples))
-    est_prep_a_ns = float(statistics.median(prep_a_samples))
-    est_b_ns = float(statistics.median(call_b_samples))
-    est_prep_b_ns = float(statistics.median(prep_b_samples))
-
-    if 0.5 <= (est_a_ns / max(est_b_ns, 1.0)) <= 2.0:
-        shared_reps = _compute_reps(
-            max(est_a_ns, est_b_ns),
-            max(est_prep_a_ns, est_prep_b_ns),
-        )
-        reps_a = shared_reps
-        reps_b = shared_reps
-    else:
-        reps_a = _compute_reps(est_a_ns, est_prep_a_ns)
-        reps_b = _compute_reps(est_b_ns, est_prep_b_ns)
+    # Same two-level design as _run_measure_single: calibration probes span
+    # up to 3 instances (seeds 0..2), but every timed round re-times the
+    # shared fixed instance 0 for both solutions, so round r of A and round
+    # r of B are paired on identical input and sample spread reflects
+    # hardware jitter, not instance variance.
+    mutates_a = _probe_mutates_input(
+        sol_a,
+        base_args_0,
+        label="solution_a",
+        size=size,
+        stratum=stratum,
+        status_path=status_path,
+    )
+    mutates_b = _probe_mutates_input(
+        sol_b,
+        base_args_0,
+        label="solution_b",
+        size=size,
+        stratum=stratum,
+        status_path=status_path,
+    )
+    probe_args_list = _build_probe_args(
+        config,
+        size,
+        stratum,
+        seed,
+        [sol_a.info, sol_b.info],
+        status_path,
+        base_args_0,
+        samples,
+    )
+    reps_a, reps_b = _calibrate_pair_reps(
+        sol_a,
+        sol_b,
+        probe_args_list,
+        warmup=warmup,
+        size=size,
+        stratum=stratum,
+        status_path=status_path,
+    )
+    _clear_method_caches(sol_a.solution_cls)
+    _clear_method_caches(sol_b.solution_cls)
 
     raw_a_ns: list[float] = []
     raw_b_ns: list[float] = []
     for r in range(samples):
-        if r == 0:
-            sample_args = base_args_0
-        else:
-            case_seed = derive_case_seed(seed, size, stratum, r)
-            sample_args = _generate_case_args(
-                config, size, stratum, case_seed, [sol_a.info, sol_b.info], status_path
-            )
         order = ("A", "B") if (r % 2 == 0) else ("B", "A")
         for label_code in order:
             if label_code == "A":
                 raw_a_ns.append(
                     _time_batched_sample(
                         sol_a,
-                        sample_args,
+                        base_args_0,
                         reps_a,
                         label="solution_a",
                         size=size,
                         stratum=stratum,
                         status_path=status_path,
+                        reuse_args=not mutates_a,
                     )
                 )
             else:
                 raw_b_ns.append(
                     _time_batched_sample(
                         sol_b,
-                        sample_args,
+                        base_args_0,
                         reps_b,
                         label="solution_b",
                         size=size,
                         stratum=stratum,
                         status_path=status_path,
+                        reuse_args=not mutates_b,
                     )
                 )
+        _clear_method_caches(sol_a.solution_cls)
+        _clear_method_caches(sol_b.solution_cls)
 
     cur_a, peak_a = _measure_memory_single(
         sol_a,

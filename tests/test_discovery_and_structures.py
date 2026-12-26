@@ -892,3 +892,38 @@ def test_audit_regressions_structures_validators_and_unordered_return_type(
     )
     loaded_iv = _apply_unordered_to_loaded(load_config(cfg_iv), True)
     assert loaded_iv.compare_outputs_fn is compare_unordered_elements
+
+
+def test_load_module_cache_reuse_reload_on_edit_and_bound(tmp_path: Path) -> None:
+    from leetbench.discovery import _load_module
+    from leetbench.models import ConfigValidationError
+
+    sol_path = _write_py(
+        tmp_path, "cached_sol.py",
+        "class Solution:\n    def solve(self, xs):\n        return len(xs)\n",
+    )
+    _, mod1 = _load_module(sol_path, kind="solution", error_cls=ConfigValidationError, inject_prelude=True)
+    _, mod2 = _load_module(sol_path, kind="solution", error_cls=ConfigValidationError, inject_prelude=True)
+    assert mod1 is mod2
+    assert sys.modules[mod1.__name__] is mod1
+
+    # Editing the file (size/mtime change) reloads and evicts the stale module.
+    sol_path.write_text(
+        "class Solution:\n    def solve(self, xs):\n        return len(xs) + 1  # edited\n",
+        encoding="utf-8",
+    )
+    _, mod3 = _load_module(sol_path, kind="solution", error_cls=ConfigValidationError, inject_prelude=True)
+    assert mod3 is not mod1
+    assert sys.modules.get(mod1.__name__) is not mod1
+    assert mod3.Solution().solve([1]) == 2
+
+    # Cache is bounded: loading many distinct files evicts LRU sys.modules entries.
+    loaded_mods = []
+    for i in range(40):
+        p = _write_py(tmp_path, f"cached_cfg_{i}.py", f"V = {i}\n")
+        _, mm = _load_module(p, kind="config", error_cls=ConfigValidationError)
+        loaded_mods.append(mm)
+    still_registered = [m for m in loaded_mods if sys.modules.get(m.__name__) is m]
+    assert len(still_registered) <= 32
+    assert sys.modules.get(loaded_mods[0].__name__) is not loaded_mods[0]
+    assert sys.modules.get(loaded_mods[-1].__name__) is loaded_mods[-1]

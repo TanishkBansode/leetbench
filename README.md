@@ -22,12 +22,13 @@ LeetBench lets you drop unmodified LeetCode `Solution` files next to a small `co
 - **Differential testing & interleaved comparisons**: Verifies equivalence (or custom `validate` / `compare_outputs` rules for problems with multiple valid outputs) before interleaving `A/B` and `B/A` timing rounds.
 
 ### What LeetBench Cannot Reliably Determine
-- **Empirical scaling is NOT a mathematical proof**: Fitting `O(1)`, `O(log N)`, `O(sqrt N)`, `O(N)`, `O(N log N)`, `O(N^2)`, or `O(N^3)` over finite sizes describes *observed* behavior on those sizes and strata only. When sizes are too narrow, noisy, or bootstrap resampling fails to separate competing curves, LeetBench explicitly reports `"inconclusive"` rather than guessing.
+- **Empirical scaling is NOT a mathematical proof**: Fitting `O(1)`, `O(log N)`, `O(sqrt N)`, `O(N)`, `O(N log N)`, `O(N log^2 N)`, `O(N sqrt N)`, `O(N^2)`, `O(N^3)`, and (for small sizes) `O(2^N)`/`O(N*2^N)` over finite sizes describes *observed* behavior on those sizes and strata only. When sizes are too narrow, noisy, or bootstrap resampling fails to separate competing curves, LeetBench explicitly reports `"inconclusive"` rather than guessing.
 - **Python opcodes exclude C built-ins & C extensions**: Separate-pass opcode counting measures Python bytecode instructions executed inside solution-file frames only. Built-in/C operations such as `sum()`, `sorted()`, or `list.sort()` execute in C without emitting Python opcodes in solution frames; opcode counts are strictly supplementary and never override wall-clock scaling.
 - **`tracemalloc` is NOT total process RSS or LeetCode memory**: `tracemalloc` tracks **Python-level heap allocations** (current delta and peak traced bytes inside the call). It excludes the Python interpreter baseline, shared libraries, OS process RSS, and C-extension buffers not routed through Python's allocator, and cannot match LeetCode's online-judge memory numbers.
 - **Zero AST warnings does NOT mean optimal code**: Static AST checks (`list.pop(0)` in loops, slicing in loops, linear `in` checks, repeated sorting, copying, recursive slicing, loop allocations) are heuristic warnings only. Clean code can still have suboptimal algorithmic complexity.
 - **Bootstrap 95% CI, A/A noise floor, and majority verdicts**: On macOS `arm64` (Apple Silicon), `time.perf_counter_ns()` advances in ~41.67 ns (24 MHz counter) ticks; on Linux, it uses `CLOCK_MONOTONIC` (typically higher nominal resolution, still subject to OS scheduling jitter). Even with calibrated inner batching, two implementations only produce a winner at a `(size, stratum)` cell when the bootstrap 95% CI on `A / B` excludes `1.0x` and the relative effect exceeds the measured A/A noise floor. Overall `overall_winner` further requires a strict majority of meaningful cells and an overall geometric-mean speedup exceeding the A/A noise floor; if both sides win meaningful cells reaching the majority threshold it reports `"mixed"`, otherwise it stays `"inconclusive"`.
 - **Local hardware != LeetCode judge**: Your local CPU (Apple Silicon, x86_64, ARM64), OS, Python version, thermal state, and background load differ from LeetCode's judge containers.
+- **Single-process layout bias**: All samples for one `(size, stratum)` cell run inside one worker process, i.e. one heap layout and one `PYTHONHASHSEED`. Memory-layout and hash-seed effects can shift timings by a few percent between processes; treat close calls accordingly (there is currently no multi-process `--rigorous` mode).
 
 ---
 
@@ -214,7 +215,7 @@ config_source = custom_cfg.to_config_py()
 res = run_benchmark("solution.py", custom_cfg, samples=10)
 ```
 
-> **Note:** Custom callables passed to `Stratum`, `.with_validate()`, or `.with_compare_outputs()` must be `STRATA_GENERATORS` keys, `leetbench.*`/stdlib imports, or top-level functions defined in a file-backed module (lambdas and local closures fail fast with `ConfigValidationError`).
+> **Note:** Custom callables passed to `Stratum`, `.with_validate()`, or `.with_compare_outputs()` must be `STRATA_GENERATORS` keys, `leetbench.*`/stdlib imports, or top-level functions defined in a file-backed module (lambdas and local closures fail fast with `ConfigValidationError`). Exported configs that reference such user-defined functions embed the **absolute local file path** (via `_load_callable_from_file`), so they are machine-local and will not run unchanged on another machine.
 
 ### Presets & Templates API (`leetbench.problems`, `leetbench.templates`, `leetbench.datasets`)
 - `list_problems(tag=None, list_name=None, kind=None, tier=None, difficulty=None, search=None) -> list[ProblemMeta]`
