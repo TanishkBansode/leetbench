@@ -9,7 +9,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 if TYPE_CHECKING:
     from leetbench.problems.spec import ProblemSpec
@@ -1459,6 +1459,13 @@ def _handle_problems_sync(args: argparse.Namespace) -> int:
             hint="Check network access or set LEETBENCH_DATASET_DIR to a local directory containing JSONL splits.",
         )
         return 3
+    except OSError as exc:
+        progress.finish(ok=False)
+        _err(
+            f"I/O error during sync: {exc}",
+            hint="Check that the local dataset cache directory is writable (LEETBENCH_CACHE_DIR).",
+        )
+        return 2
     finally:
         if not succeeded:
             progress.finish(ok=False)

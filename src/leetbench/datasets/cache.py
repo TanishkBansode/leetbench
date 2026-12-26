@@ -190,19 +190,36 @@ def _ingest_jsonl_into_db(
     force: bool,
 ) -> int:
     rows_to_insert: list[tuple[str, int, str, str, str, str]] = []
-    with jsonl_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            item = json.loads(line)
-            slug = str(item["task_id"]).strip()
-            qid = int(item["question_id"])
-            starter_code = str(item["starter_code"])
-            entry_point = str(item["entry_point"])
-            test_code = str(item["test"])
-            rows_to_insert.append(
-                (slug, qid, split, starter_code, entry_point, test_code)
-            )
+    try:
+        with jsonl_path.open("r", encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                    slug = str(item["task_id"]).strip()
+                    qid = int(item["question_id"])
+                    starter_code = str(item["starter_code"])
+                    entry_point = str(item["entry_point"])
+                    test_code = str(item["test"])
+                except (
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    AttributeError,
+                    OverflowError,
+                ) as exc:
+                    raise ConfigValidationError(
+                        f"Failed to parse dataset JSONL {jsonl_path} "
+                        f"at line {line_no}: {exc}"
+                    ) from exc
+                rows_to_insert.append(
+                    (slug, qid, split, starter_code, entry_point, test_code)
+                )
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigValidationError(
+            f"Failed to read dataset JSONL {jsonl_path}: {exc}"
+        ) from exc
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if force and db_path.is_file():

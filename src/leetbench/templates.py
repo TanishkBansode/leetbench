@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Final
 
 from leetbench.config_api import BenchmarkConfig, Stratum
 from leetbench.generators import (

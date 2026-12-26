@@ -3,9 +3,9 @@ from __future__ import annotations
 import gc
 import math
 import subprocess
-import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 

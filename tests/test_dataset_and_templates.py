@@ -6,15 +6,21 @@ import math
 import os
 import random
 import re
-import sqlite3
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10: tomllib was added in 3.11
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 
 from leetbench.config_api import BenchmarkConfig
 from leetbench.datasets import (
@@ -153,12 +159,13 @@ def _run_cli(
 
 
 def test_bundled_dataset_catalog_and_package_data_integrity() -> None:
-    pyproject_data = tomllib.loads(
-        (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    )
-    assert pyproject_data["project"]["dependencies"] == []
-    pkg_data = pyproject_data["tool"]["setuptools"]["package-data"]
-    assert pkg_data.get("leetbench.datasets") == ["_dataset_catalog.json.gz"]
+    if tomllib is not None:
+        pyproject_data = tomllib.loads(
+            (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        assert pyproject_data["project"]["dependencies"] == []
+        pkg_data = pyproject_data["tool"]["setuptools"]["package-data"]
+        assert pkg_data.get("leetbench.datasets") == ["_dataset_catalog.json.gz"]
 
     catalog = load_dataset_catalog()
     assert len(catalog) == 2869

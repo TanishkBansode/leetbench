@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from collections import deque
@@ -13,7 +12,7 @@ from leetbench.discovery import (
     load_solution,
     validate_generator_compatibility,
 )
-from leetbench.models import ConfigValidationError, SolutionDiscoveryError
+from leetbench.models import SolutionDiscoveryError
 from leetbench.structures import (
     GraphNode,
     ListNode,

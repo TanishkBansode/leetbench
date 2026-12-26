@@ -11,7 +11,7 @@ import pytest
 from leetbench import _worker
 from leetbench.cli import _CONFIG_TEMPLATE
 from leetbench.config_api import BenchmarkConfig
-from leetbench.discovery import load_config, load_config_ref, parse_module_attr_ref
+from leetbench.discovery import load_config, parse_module_attr_ref
 from leetbench.models import (
     BenchmarkRuntimeError,
     ConfigSummary,

@@ -17,7 +17,6 @@ from leetbench.models import (
     ProfileResult,
     RunResult,
     ScalingResult,
-    SizeMeasurement,
     SolutionInfo,
     TimingStats,
 )

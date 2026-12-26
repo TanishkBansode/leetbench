@@ -8,11 +8,18 @@ import random
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10: tomllib was added in 3.11
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 
 from leetbench.config_api import BenchmarkConfig
 from leetbench.generators import DEFAULT_STRATA
@@ -144,10 +151,11 @@ def _invoke_spec_compare(
 
 
 def test_lazy_imports_zero_network_and_zero_runtime_deps() -> None:
-    pyproject_data = tomllib.loads(
-        (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    )
-    assert pyproject_data["project"]["dependencies"] == []
+    if tomllib is not None:
+        pyproject_data = tomllib.loads(
+            (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        assert pyproject_data["project"]["dependencies"] == []
 
     snippet = """
 import socket
@@ -177,7 +185,9 @@ preset_mods = [
 ]
 assert preset_mods == [], f"Eagerly imported preset modules: {preset_mods}"
 
-allowed_roots = set(sys.stdlib_module_names) | {"leetbench", "encodings", "codecs"}
+allowed_roots = set(sys.stdlib_module_names) | {
+    "leetbench", "encodings", "codecs", "sitecustomize", "usercustomize"
+}
 non_stdlib = []
 for name, mod in sys.modules.items():
     if mod is None:

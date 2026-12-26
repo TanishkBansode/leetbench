@@ -697,8 +697,8 @@ def values_equal(a: Any, b: Any) -> bool:
                     outer_stack.append((_CMP_PAIR, va, vb))
             continue
 
-        if (isinstance(cur_a, set) and isinstance(cur_b, set)) or (
-            isinstance(cur_a, frozenset) and isinstance(cur_b, frozenset)
+        if isinstance(cur_a, (set, frozenset)) and isinstance(
+            cur_b, (set, frozenset)
         ):
             if len(cur_a) != len(cur_b):
                 return False

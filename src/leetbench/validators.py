@@ -42,7 +42,7 @@ def _canon_key(val: Any) -> tuple[Any, ...]:
             _, obj_id, tag, buf, dst, idx = frame
             active_depth.pop(obj_id, None)
             depth -= 1
-            if tag in ("8_dict", "8_set", "8_frozenset"):
+            if tag in ("8_dict", "8_set"):
                 dst[idx] = (tag, tuple(sorted(buf)))
             else:
                 dst[idx] = (tag, tuple(buf))
@@ -112,7 +112,7 @@ def _canon_key(val: Any) -> tuple[Any, ...]:
         elif isinstance(item, (set, frozenset)):
             elems = list(item)
             buf = [None] * len(elems)
-            tag = "8_set" if isinstance(item, set) else "8_frozenset"
+            tag = "8_set"
             obj_id = id(item)
             active_depth[obj_id] = (depth, 0)
             depth += 1
