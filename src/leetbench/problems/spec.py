@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import dataclasses
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
+from leetbench.discovery import _validate_sizes_seq, _validate_strata_override
 from leetbench.models import ConfigValidationError, LoadedConfig
 
 if TYPE_CHECKING:
@@ -173,56 +173,21 @@ class ProblemSpec:
     ) -> LoadedConfig:
         """Build an executable LoadedConfig directly from this ProblemSpec."""
         if sizes is not None:
-            if isinstance(sizes, (str, bytes)) or not isinstance(sizes, Sequence):
-                raise ConfigValidationError(
-                    "sizes must be a non-empty sequence of positive integers"
-                )
-            if len(sizes) == 0:
-                raise ConfigValidationError("sizes must not be empty")
-            seen_sizes: set[int] = set()
-            final_sizes: list[int] = []
-            for s in sizes:
-                if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
-                    raise ConfigValidationError(
-                        f"Invalid size {s!r}: all sizes must be strictly positive integers"
-                    )
-                if s in seen_sizes:
-                    raise ConfigValidationError(
-                        f"Duplicate size {s}: sizes must be unique"
-                    )
-                if s < self.min_n:
-                    raise ConfigValidationError(
-                        f"Size {s} is below minimum problem size min_n={self.min_n} "
-                        f"for {self.slug!r}"
-                    )
-                seen_sizes.add(s)
-                final_sizes.append(s)
-            final_sizes.sort()
+            final_sizes = _validate_sizes_seq(
+                sizes,
+                min_n=self.min_n,
+                label=f"sizes ({self.slug!r})",
+            )
         else:
             final_sizes = list(self.default_sizes)
 
         if strata is not None:
-            if isinstance(strata, (str, bytes)) or not isinstance(strata, Sequence):
-                raise ConfigValidationError(
-                    "'strata' override must be a sequence of stratum names, not a string"
-                )
-            if len(strata) == 0:
-                raise ConfigValidationError("Requested 'strata' override must not be empty")
-            final_strata: list[str] = []
-            seen_strata: set[str] = set()
-            for st in strata:
-                if not isinstance(st, str) or not st.strip():
-                    raise ConfigValidationError(
-                        f"Invalid requested stratum {st!r}: must be a non-empty string"
-                    )
-                if st not in self.strata:
-                    raise ConfigValidationError(
-                        f"Requested stratum {st!r} is not in preset strata {list(self.strata)} "
-                        f"for {self.slug!r}"
-                    )
-                if st not in seen_strata:
-                    seen_strata.add(st)
-                    final_strata.append(st)
+            final_strata = _validate_strata_override(
+                strata,
+                declared_strata=self.strata,
+                generate_arity=3,
+                source_desc=f"preset:{self.slug}",
+            )
         else:
             final_strata = list(self.strata)
 
@@ -242,33 +207,6 @@ class ProblemSpec:
         if eff_unordered:
             cfg_ref["unordered"] = True
 
-        lc_fields = {f.name for f in dataclasses.fields(LoadedConfig)}
-        extra: dict[str, Any] = {}
-        if "config_ref" in lc_fields:
-            extra["config_ref"] = cfg_ref
-        if "problem_id" in lc_fields:
-            extra["problem_id"] = self.id
-        if "problem_slug" in lc_fields:
-            extra["problem_slug"] = self.slug
-        if "official_constraints" in lc_fields:
-            extra["official_constraints"] = dict(self.official_constraints)
-        if "min_n" in lc_fields:
-            extra["min_n"] = self.min_n
-        if "official_max_n" in lc_fields:
-            extra["official_max_n"] = self.official_max_n
-        if "dataset_cases" in lc_fields:
-            extra["dataset_cases"] = self.dataset_cases
-        if "unordered" in lc_fields:
-            extra["unordered"] = eff_unordered
-        if "tier" in lc_fields:
-            extra["tier"] = self.tier
-        if "source" in lc_fields:
-            extra["source"] = self.source
-        if "param_types" in lc_fields:
-            extra["param_types"] = tuple(self.param_types)
-        if "return_type" in lc_fields:
-            extra["return_type"] = self.return_type
-
         return LoadedConfig(
             file_path=f"<preset:{self.slug}>",
             sizes=final_sizes,
@@ -281,5 +219,16 @@ class ProblemSpec:
             validate_fn=self.validate,
             compare_outputs_fn=cmp_fn,
             sizes_explicit=True,
-            **extra,
+            config_ref=cfg_ref,
+            problem_id=self.id,
+            problem_slug=self.slug,
+            official_constraints=dict(self.official_constraints),
+            min_n=self.min_n,
+            official_max_n=self.official_max_n,
+            dataset_cases=self.dataset_cases,
+            unordered=eff_unordered,
+            tier=self.tier,
+            source=self.source,
+            param_types=tuple(self.param_types),
+            return_type=self.return_type,
         )

@@ -36,7 +36,11 @@ from leetbench.problems import (
 from leetbench.problems._index import _EP_CACHE, _INDEX, _LOADED_CACHE
 from leetbench.runner import run_benchmark
 from leetbench.structures import clone_value, values_equal
-from tests.preset_oracles import ORACLES, check_official_constraints, compile_solution_class
+from tests.preset_oracles import (
+    ORACLES,
+    check_official_constraints,
+    compile_solution_class,
+)
 from tests.preset_oracles.oracles import USER_784_SOLUTION_SOURCE
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -265,11 +269,14 @@ def test_problems_package_has_no_copied_leetcode_prose_or_judge_tests() -> None:
             )
         tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if len(node.value) > 200:
-                    raise AssertionError(
-                        f"Unexpectedly long string literal ({len(node.value)} chars) in {path.name}: {node.value[:80]!r}"
-                    )
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and len(node.value) > 200
+            ):
+                raise AssertionError(
+                    f"Unexpectedly long string literal ({len(node.value)} chars) in {path.name}: {node.value[:80]!r}"
+                )
 
 
 # ---------------------------------------------------------------------------

@@ -60,10 +60,7 @@ def _is_valid_topological_order(
         ):
             return False
         pos[node] = idx
-    for course, prereq in prerequisites:
-        if pos[prereq] >= pos[course]:
-            return False
-    return True
+    return all(pos[prereq] < pos[course] for course, prereq in prerequisites)
 
 
 def validate(inputs: tuple[int, list[list[int]]], output: list[int]) -> bool:

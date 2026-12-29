@@ -12,6 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from leetbench.discovery import (
+    DEFAULT_ADAPTIVE_SIZES,
+    _accepts_arity,
+    _validate_sizes_seq,
+)
 from leetbench.generators import STRATA_GENERATORS
 from leetbench.models import ConfigValidationError, LoadedConfig
 
@@ -46,10 +51,6 @@ def _inspect_callable_arity(fn: Any, *, label: str) -> tuple[int, int | None]:
     return min_pos, (None if has_varargs else total_pos)
 
 
-def _accepts_arity(min_pos: int, max_pos: int | None, n: int) -> bool:
-    return min_pos <= n and (max_pos is None or max_pos >= n)
-
-
 def _validate_validate_fn(fn: Callable[..., bool] | None) -> None:
     if fn is None:
         return
@@ -72,29 +73,7 @@ def _validate_compare_fn(fn: Callable[..., bool] | None) -> None:
 
 
 def _validate_sizes(sizes: Sequence[int], *, min_n: int = 1) -> tuple[int, ...]:
-    if isinstance(sizes, (str, bytes)) or not isinstance(sizes, Sequence):
-        raise ConfigValidationError(
-            "sizes must be a non-empty sequence of positive integers"
-        )
-    if len(sizes) == 0:
-        raise ConfigValidationError("sizes must not be empty")
-    seen: set[int] = set()
-    cleaned: list[int] = []
-    for s in sizes:
-        if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
-            raise ConfigValidationError(
-                f"Invalid size {s!r}: all sizes must be strictly positive integers"
-            )
-        if s in seen:
-            raise ConfigValidationError(f"Duplicate size {s}: sizes must be unique")
-        if s < min_n:
-            raise ConfigValidationError(
-                f"Size {s} is below minimum problem size min_n={min_n}"
-            )
-        seen.add(s)
-        cleaned.append(s)
-    cleaned.sort()
-    return tuple(cleaned)
+    return tuple(_validate_sizes_seq(sizes, min_n=min_n, label="sizes"))
 
 
 def _validate_literal_value(val: Any) -> None:
@@ -247,38 +226,32 @@ def _describe_callable_target(fn: Callable[..., Any]) -> tuple[str, ...]:
             raise ConfigValidationError(
                 f"Cannot import module {mod_name!r} for callable {qualname!r}: {exc}"
             ) from exc
-        obj: Any = mod
-        for part in qualname.split("."):
-            if not hasattr(obj, part):
-                raise ConfigValidationError(
-                    f"Callable {qualname!r} could not be resolved on module {mod_name!r}"
-                )
-            obj = getattr(obj, part)
-        if obj is not fn:
+        origin = mod_name
+        result = ("import", mod_name, qualname)
+    else:
+        mod = sys.modules.get(mod_name)
+        mod_file = getattr(mod, "__file__", None) if mod is not None else None
+        if not mod_file or not Path(mod_file).is_file():
             raise ConfigValidationError(
-                f"Resolved attribute {mod_name}.{qualname} does not match target callable"
+                f"Cannot serialize callable {qualname!r} from module {mod_name!r}: "
+                "module has no backing file on disk. Move the function to a top-level module file."
             )
-        return ("import", mod_name, qualname)
+        resolved_file = str(Path(mod_file).resolve())
+        origin = resolved_file
+        result = ("file", resolved_file, qualname)
 
-    mod = sys.modules.get(mod_name)
-    mod_file = getattr(mod, "__file__", None) if mod is not None else None
-    if not mod_file or not Path(mod_file).is_file():
-        raise ConfigValidationError(
-            f"Cannot serialize callable {qualname!r} from module {mod_name!r}: "
-            "module has no backing file on disk. Move the function to a top-level module file."
-        )
-    obj = mod
+    obj: Any = mod
     for part in qualname.split("."):
         if not hasattr(obj, part):
             raise ConfigValidationError(
-                f"Cannot serialize callable {qualname!r}: attribute {part!r} not found on {mod_file}"
+                f"Cannot serialize callable {qualname!r}: attribute {part!r} not found on {origin}"
             )
         obj = getattr(obj, part)
     if obj is not fn:
         raise ConfigValidationError(
-            f"Cannot serialize callable {qualname!r}: attribute in {mod_file} does not match function object"
+            f"Cannot serialize callable {qualname!r}: attribute in {origin} does not match function object"
         )
-    return ("file", str(Path(mod_file).resolve()), qualname)
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,9 +523,7 @@ class BenchmarkConfig:
         )
         if self.validate_fn is not spec.validate:
             return True
-        if self.compare_outputs_fn is not spec.compare_outputs:
-            return True
-        return False
+        return self.compare_outputs_fn is not spec.compare_outputs
 
     def to_loaded_config(self) -> LoadedConfig:
         """Convert this BenchmarkConfig into an executable LoadedConfig."""
@@ -563,8 +534,6 @@ class BenchmarkConfig:
             sizes = list(self.sizes)
             sizes_explicit = True
         else:
-            from leetbench.discovery import DEFAULT_ADAPTIVE_SIZES
-
             sizes = list(DEFAULT_ADAPTIVE_SIZES)
             sizes_explicit = False
 
@@ -596,31 +565,6 @@ class BenchmarkConfig:
         def _generate(n: int, rng: random.Random, stratum: str = strata_names[0]) -> tuple[Any, ...]:
             return self.generate(n, rng, stratum)
 
-        lc_fields = {f.name for f in dataclasses.fields(LoadedConfig)}
-        extra: dict[str, Any] = {}
-        if "config_ref" in lc_fields:
-            extra["config_ref"] = cfg_ref
-        if "problem_id" in lc_fields:
-            extra["problem_id"] = problem_id
-        if "problem_slug" in lc_fields:
-            extra["problem_slug"] = self.problem_slug
-        if "official_constraints" in lc_fields:
-            extra["official_constraints"] = (
-                dict(self.official_constraints)
-                if self.official_constraints is not None
-                else None
-            )
-        if "min_n" in lc_fields:
-            extra["min_n"] = self.min_n
-        if "official_max_n" in lc_fields:
-            extra["official_max_n"] = self.official_max_n
-        if "unordered" in lc_fields:
-            extra["unordered"] = self.unordered
-        if "tier" in lc_fields:
-            extra["tier"] = eff_tier
-        if "source" in lc_fields:
-            extra["source"] = eff_source
-
         return LoadedConfig(
             file_path="<BenchmarkConfig>",
             sizes=sizes,
@@ -633,7 +577,19 @@ class BenchmarkConfig:
             validate_fn=self.validate_fn,
             compare_outputs_fn=self.compare_outputs_fn,
             sizes_explicit=sizes_explicit,
-            **extra,
+            config_ref=cfg_ref,
+            problem_id=problem_id,
+            problem_slug=self.problem_slug,
+            official_constraints=(
+                dict(self.official_constraints)
+                if self.official_constraints is not None
+                else None
+            ),
+            min_n=self.min_n,
+            official_max_n=self.official_max_n,
+            unordered=self.unordered,
+            tier=eff_tier,
+            source=eff_source,
         )
 
     def to_config_py(

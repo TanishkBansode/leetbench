@@ -23,6 +23,7 @@ from leetbench.models import (
     SolutionDiscoveryError,
 )
 from leetbench.reporting import (
+    _render_table,
     format_compare_compact,
     format_compare_report,
     format_run_compact,
@@ -909,7 +910,7 @@ def _render_solution_stub(
         lines.append("")
 
     params_sig = ", ".join(
-        f"{name}: {ptype}" for name, ptype in zip(param_names, param_types)
+        f"{name}: {ptype}" for name, ptype in zip(param_names, param_types, strict=True)
     )
     param_clause = f", {params_sig}" if params_sig else ""
     lines.extend(
@@ -922,6 +923,33 @@ def _render_solution_stub(
         ]
     )
     return "\n".join(lines)
+
+
+def _refuse_if_all_exist(
+    config_path: Path,
+    solution_path: Path,
+    *,
+    force: bool,
+) -> bool:
+    if not force and config_path.exists() and solution_path.exists():
+        _err(
+            f"Refusing to overwrite existing files: {config_path}, {solution_path}",
+            hint="Re-run with --force to overwrite, or target a different directory / --solution-name.",
+        )
+        return True
+    return False
+
+
+def _format_signature_str(
+    method: str,
+    param_names: Sequence[str],
+    param_types: Sequence[str],
+    return_type: str,
+) -> str:
+    params_sig = ", ".join(
+        f"{name}: {ptype}" for name, ptype in zip(param_names, param_types, strict=True)
+    )
+    return f"def {method}({params_sig}) -> {return_type}"
 
 
 def _handle_init(args: argparse.Namespace) -> int:
@@ -1002,11 +1030,7 @@ def _handle_init(args: argparse.Namespace) -> int:
                     hint="Verify the preset plugin, dataset cache, or problem reference.",
                 )
                 return 3
-            if not args.force and config_path.exists() and solution_path.exists():
-                _err(
-                    f"Refusing to overwrite existing files: {config_path}, {solution_path}",
-                    hint="Re-run with --force to overwrite, or target a different directory / --solution-name.",
-                )
+            if _refuse_if_all_exist(config_path, solution_path, force=args.force):
                 return 2
             input_type = ", ".join(norm_types) if norm_types else "dataset"
             oc = {
@@ -1071,11 +1095,7 @@ def _handle_init(args: argparse.Namespace) -> int:
                     hint="Verify the preset plugin, dataset cache, or problem reference.",
                 )
                 return 3
-            if not args.force and config_path.exists() and solution_path.exists():
-                _err(
-                    f"Refusing to overwrite existing files: {config_path}, {solution_path}",
-                    hint="Re-run with --force to overwrite, or target a different directory / --solution-name.",
-                )
+            if _refuse_if_all_exist(config_path, solution_path, force=args.force):
                 return 2
             config_content = spec.to_benchmark_config().to_config_py(
                 standalone=bool(args.standalone),
@@ -1104,11 +1124,7 @@ def _handle_init(args: argparse.Namespace) -> int:
                 hint="Run 'leetbench templates list' to inspect available templates.",
             )
             return 2
-        if not args.force and config_path.exists() and solution_path.exists():
-            _err(
-                f"Refusing to overwrite existing files: {config_path}, {solution_path}",
-                hint="Re-run with --force to overwrite, or target a different directory / --solution-name.",
-            )
+        if _refuse_if_all_exist(config_path, solution_path, force=args.force):
             return 2
         tpl_cfg = get_template(tpl_meta.name)
         config_content = tpl_cfg.to_config_py(standalone=bool(args.standalone))
@@ -1121,11 +1137,7 @@ def _handle_init(args: argparse.Namespace) -> int:
         )
         tpl_label = tpl_meta.name
     else:
-        if not args.force and config_path.exists() and solution_path.exists():
-            _err(
-                f"Refusing to overwrite existing files: {config_path}, {solution_path}",
-                hint="Re-run with --force to overwrite, or target a different directory / --solution-name.",
-            )
+        if _refuse_if_all_exist(config_path, solution_path, force=args.force):
             return 2
         config_content = _CONFIG_TEMPLATE
         solution_content = _SOLUTION_TEMPLATE
@@ -1219,7 +1231,7 @@ def _handle_problems_list(args: argparse.Namespace) -> int:
         return 0
 
     headers = ["ID", "Slug", "Difficulty", "Tier", "Kind", "Method", "Lists"]
-    rows = [
+    rows: list[list[str | tuple[str, str | None]]] = [
         [
             str(m.id),
             m.slug,
@@ -1231,24 +1243,6 @@ def _handle_problems_list(args: argparse.Namespace) -> int:
         ]
         for m in display_metas
     ]
-    widths = [len(h) for h in headers]
-    for row in rows:
-        for idx, cell in enumerate(row):
-            widths[idx] = max(widths[idx], len(cell))
-
-    def _fmt_row(cells: list[str], *, right_zero: bool = True) -> str:
-        formatted = []
-        for idx, cell in enumerate(cells):
-            if idx == 0 and right_zero:
-                formatted.append(cell.rjust(widths[idx]))
-            else:
-                formatted.append(cell.ljust(widths[idx]))
-        return "  ".join(formatted)
-
-    header_line = _fmt_row(headers)
-    if use_color:
-        header_line = f"\x1b[1m{header_line}\x1b[0m"
-    sep_line = "  ".join("-" * w for w in widths)
     if len(display_metas) < total_count:
         footer = (
             f"Showing {len(display_metas)} of {total_count} preset(s) "
@@ -1256,13 +1250,21 @@ def _handle_problems_list(args: argparse.Namespace) -> int:
         )
     else:
         footer = f"Total: {total_count} preset(s) ({curated_count} curated, {dataset_count} dataset)"
-    lines = [header_line, sep_line, *(_fmt_row(r) for r in rows), "", footer]
+    lines = [
+        *_render_table(headers, rows, right_align={0}, indent="", use_color=use_color),
+        "",
+        footer,
+    ]
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
 
 def _handle_problems_show(args: argparse.Namespace) -> int:
-    from leetbench.problems import ProblemNotFoundError, get_problem, resolve_problem_ref
+    from leetbench.problems import (
+        ProblemNotFoundError,
+        get_problem,
+        resolve_problem_ref,
+    )
 
     meta = None
     plugin_spec = None
@@ -1288,11 +1290,9 @@ def _handle_problems_show(args: argparse.Namespace) -> int:
         from leetbench.datasets.cache import DATASET_LICENSE, is_split_cached
 
         cached = is_split_cached(meta.split) if meta.split else False
-        params_sig = ", ".join(
-            f"{name}: {ptype}"
-            for name, ptype in zip(meta.param_names, meta.param_types)
+        signature = _format_signature_str(
+            meta.method, meta.param_names, meta.param_types, meta.return_type
         )
-        signature = f"def {meta.method}({params_sig}) -> {meta.return_type}"
 
         if args.json:
             payload = {
@@ -1363,10 +1363,9 @@ def _handle_problems_show(args: argparse.Namespace) -> int:
         )
         return 3
 
-    params_sig = ", ".join(
-        f"{name}: {ptype}" for name, ptype in zip(spec.param_names, spec.param_types)
+    signature = _format_signature_str(
+        spec.method, spec.param_names, spec.param_types, spec.return_type
     )
-    signature = f"def {spec.method}({params_sig}) -> {spec.return_type}"
 
     if args.json:
         payload = {
@@ -1507,32 +1506,20 @@ def _handle_templates_list(args: argparse.Namespace) -> int:
 
     use_color = resolve_color(no_color=args.no_color, stream=sys.stdout)
     headers = ["Name", "Method", "Params", "Default Sizes", "Description"]
-    rows = [
+    rows: list[list[str | tuple[str, str | None]]] = [
         [
             m.name,
             m.method,
-            ", ".join(f"{n}: {t}" for n, t in zip(m.param_names, m.param_types)),
+            ", ".join(
+                f"{n}: {t}" for n, t in zip(m.param_names, m.param_types, strict=True)
+            ),
             ",".join(str(s) for s in m.default_sizes),
             m.description,
         ]
         for m in metas
     ]
-    widths = [len(h) for h in headers]
-    for row in rows:
-        for idx, cell in enumerate(row):
-            widths[idx] = max(widths[idx], len(cell))
-
-    def _fmt_row(cells: list[str]) -> str:
-        return "  ".join(cell.ljust(widths[idx]) for idx, cell in enumerate(cells))
-
-    header_line = _fmt_row(headers)
-    if use_color:
-        header_line = f"\x1b[1m{header_line}\x1b[0m"
-    sep_line = "  ".join("-" * w for w in widths)
     lines = [
-        header_line,
-        sep_line,
-        *(_fmt_row(r) for r in rows),
+        *_render_table(headers, rows, indent="", use_color=use_color),
         "",
         f"Total: {len(metas)} template(s)",
     ]

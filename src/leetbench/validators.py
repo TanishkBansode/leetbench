@@ -6,9 +6,9 @@ from collections import Counter, deque
 from typing import Any
 
 from leetbench.structures import (
+    _HAS_NAN,
     ListNode,
     TreeNode,
-    _HAS_NAN,
     _node_kind,
     linked_list_has_cycle,
     linked_list_to_list,
@@ -212,6 +212,20 @@ def compare_unordered_elements(
     return Counter(keys_a) == Counter(keys_b)
 
 
+def _canonical_groups(out: Any) -> list[tuple[Any, ...]] | None:
+    if not isinstance(out, list):
+        return None
+    groups: list[tuple[Any, ...]] = []
+    for sub in out:
+        if not isinstance(sub, list):
+            return None
+        sub_keys = [_canon_key(x) for x in sub]
+        if any(k is _HAS_NAN for k in sub_keys):
+            return None
+        groups.append(tuple(sorted(sub_keys)))
+    return groups
+
+
 def compare_unordered_lists_of_lists(
     orig_inputs: tuple[Any, ...],
     out_a: Any,
@@ -223,22 +237,12 @@ def compare_unordered_lists_of_lists(
         return False
     if len(out_a) != len(out_b):
         return False
-    groups_a: list[tuple[Any, ...]] = []
-    for sub in out_a:
-        if not isinstance(sub, list):
-            return False
-        sub_keys = [_canon_key(x) for x in sub]
-        if any(k is _HAS_NAN for k in sub_keys):
-            return False
-        groups_a.append(tuple(sorted(sub_keys)))
-    groups_b: list[tuple[Any, ...]] = []
-    for sub in out_b:
-        if not isinstance(sub, list):
-            return False
-        sub_keys = [_canon_key(x) for x in sub]
-        if any(k is _HAS_NAN for k in sub_keys):
-            return False
-        groups_b.append(tuple(sorted(sub_keys)))
+    groups_a = _canonical_groups(out_a)
+    if groups_a is None:
+        return False
+    groups_b = _canonical_groups(out_b)
+    if groups_b is None:
+        return False
     return Counter(groups_a) == Counter(groups_b)
 
 
@@ -396,24 +400,23 @@ def compare_in_place_unique_prefix(
     ) and validate_in_place_unique_prefix(orig_inputs, out_b, final_b)
 
 
-def validate_search_rotated(inputs: tuple[list[int], int], output: Any) -> bool:
-    """Validate LC #33 Search in Rotated Sorted Array output."""
+def _validate_search_index(inputs: tuple[list[int], int], output: Any) -> bool:
     if not is_strict_int(output):
         return False
     nums, target = inputs
     if output == -1:
         return target not in nums
     return 0 <= output < len(nums) and nums[output] == target
+
+
+def validate_search_rotated(inputs: tuple[list[int], int], output: Any) -> bool:
+    """Validate LC #33 Search in Rotated Sorted Array output."""
+    return _validate_search_index(inputs, output)
 
 
 def validate_binary_search(inputs: tuple[list[int], int], output: Any) -> bool:
     """Validate LC #704 Binary Search output."""
-    if not is_strict_int(output):
-        return False
-    nums, target = inputs
-    if output == -1:
-        return target not in nums
-    return 0 <= output < len(nums) and nums[output] == target
+    return _validate_search_index(inputs, output)
 
 
 def validate_group_anagrams(inputs: tuple[list[str]], output: Any) -> bool:
@@ -670,21 +673,7 @@ def validate_course_schedule(
     if not isinstance(output, bool):
         return False
     num_courses, prerequisites = inputs
-    indeg = [0] * num_courses
-    adj: list[list[int]] = [[] for _ in range(num_courses)]
-    for course, prereq in prerequisites:
-        adj[prereq].append(course)
-        indeg[course] += 1
-    q: deque[int] = deque(i for i in range(num_courses) if indeg[i] == 0)
-    visited = 0
-    while q:
-        u = q.popleft()
-        visited += 1
-        for v in adj[u]:
-            indeg[v] -= 1
-            if indeg[v] == 0:
-                q.append(v)
-    return output is (visited == num_courses)
+    return output is (not _has_cycle_kahn(num_courses, prerequisites))
 
 
 def _has_cycle_kahn(num_courses: int, prerequisites: list[list[int]]) -> bool:
@@ -723,10 +712,7 @@ def validate_topological_order(
         if not is_strict_int(node) or node < 0 or node >= num_courses or pos[node] != -1:
             return False
         pos[node] = idx
-    for course, prereq in prerequisites:
-        if pos[prereq] >= pos[course]:
-            return False
-    return True
+    return all(pos[prereq] < pos[course] for course, prereq in prerequisites)
 
 
 def compare_topological_order(
@@ -846,7 +832,7 @@ def validate_letter_case_permutation(inputs: tuple[str], output: Any) -> bool:
     for item in output:
         if not isinstance(item, str) or len(item) != len(s) or item in seen:
             return False
-        for c_out, c_src in zip(item, s):
+        for c_out, c_src in zip(item, s, strict=True):
             if _is_ascii_letter(c_src):
                 if not (_is_ascii_letter(c_out) and c_out.lower() == c_src.lower()):
                     return False

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import copy
-from enum import Enum
 import math
 from collections import deque
+from enum import Enum
 from typing import Any, Sequence
 
 _PRIMITIVE_TYPES = frozenset((int, float, str, bool, bytes, type(None)))
@@ -30,8 +30,6 @@ _STORE_DEQUE_SLOT = 3
 _STORE_TUPLE_SLOT = 4
 _STORE_DICT_SLOT = 5
 _STORE_FROZENSET_SLOT = 6
-
-_TASK_CLONE = 0
 
 _CMP_PAIR = 0
 _CMP_POP_ANCESTOR = 1
@@ -268,10 +266,9 @@ def clone_value(val: Any) -> Any:
 
     memo: dict[int, Any] = {}
     root_holder: list[Any] = [None]
-    stack: list[tuple[Any, ...]] = [(_TASK_CLONE, val, _STORE_LIST, root_holder, 0)]
-    pending_tuples: dict[int, list[Any]] = {}
+    stack: list[tuple[Any, int, Any, Any]] = [(val, _STORE_LIST, root_holder, 0)]
+    pending_immutable: dict[int, list[Any]] = {}
     pending_deques: dict[int, list[Any]] = {}
-    pending_frozensets: dict[int, list[Any]] = {}
     pending_dict_entries: dict[int, list[Any]] = {}
 
     def _deliver(
@@ -285,16 +282,16 @@ def clone_value(val: Any) -> Any:
         ]
         while ready:
             rk, rt, rkey, rv = ready.pop()
-            if rk == _STORE_TUPLE_SLOT:
-                entry = pending_tuples[rt]
+            if rk in (_STORE_TUPLE_SLOT, _STORE_FROZENSET_SLOT):
+                entry = pending_immutable[rt]
                 entry[0][rkey] = rv
                 entry[1] -= 1
                 if entry[1] == 0:
-                    buf, _, waiters = pending_tuples.pop(rt)
-                    tup = tuple(buf)
-                    memo[rt] = tup
+                    buf, _, waiters, ctor = pending_immutable.pop(rt)
+                    built = ctor(buf)
+                    memo[rt] = built
                     for wk, wt, wkey in waiters:
-                        ready.append((wk, wt, wkey, tup))
+                        ready.append((wk, wt, wkey, built))
             elif rk == _STORE_DEQUE_SLOT:
                 entry = pending_deques[rt]
                 entry[1][rkey] = rv
@@ -302,16 +299,6 @@ def clone_value(val: Any) -> Any:
                 if entry[2] == 0:
                     dst_dq_done, buf, _ = pending_deques.pop(rt)
                     dst_dq_done.extend(buf)
-            elif rk == _STORE_FROZENSET_SLOT:
-                entry = pending_frozensets[rt]
-                entry[0][rkey] = rv
-                entry[1] -= 1
-                if entry[1] == 0:
-                    buf, _, waiters = pending_frozensets.pop(rt)
-                    fset = frozenset(buf)
-                    memo[rt] = fset
-                    for wk, wt, wkey in waiters:
-                        ready.append((wk, wt, wkey, fset))
             elif rk == _STORE_DICT_SLOT:
                 entry = pending_dict_entries[rt]
                 entry[rkey] = rv
@@ -323,10 +310,7 @@ def clone_value(val: Any) -> Any:
                 _store_cloned(rk, rt, rkey, rv)
 
     while stack:
-        task = stack.pop()
-        op = task[0]
-
-        _, src, kind, target, key = task
+        src, kind, target, key = stack.pop()
         src_type = type(src)
         if src_type in _PRIMITIVE_TYPES:
             _deliver(kind, target, key, src)
@@ -337,12 +321,8 @@ def clone_value(val: Any) -> Any:
             _deliver(kind, target, key, memo[src_id])
             continue
 
-        if src_id in pending_tuples:
-            pending_tuples[src_id][2].append((kind, target, key))
-            continue
-
-        if src_id in pending_frozensets:
-            pending_frozensets[src_id][2].append((kind, target, key))
+        if src_id in pending_immutable:
+            pending_immutable[src_id][2].append((kind, target, key))
             continue
 
         if src_type is list:
@@ -360,7 +340,7 @@ def clone_value(val: Any) -> Any:
                 if type(item) in _PRIMITIVE_TYPES:
                     dst_list[i] = item
                 else:
-                    stack.append((_TASK_CLONE, item, _STORE_LIST, dst_list, i))
+                    stack.append((item, _STORE_LIST, dst_list, i))
             continue
 
         if src_type is tuple:
@@ -382,8 +362,8 @@ def clone_value(val: Any) -> Any:
                     buf[i] = item
                     rem -= 1
                 else:
-                    stack.append((_TASK_CLONE, item, _STORE_TUPLE_SLOT, src_id, i))
-            pending_tuples[src_id] = [buf, rem, [(kind, target, key)]]
+                    stack.append((item, _STORE_TUPLE_SLOT, src_id, i))
+            pending_immutable[src_id] = [buf, rem, [(kind, target, key)], tuple]
             continue
 
         if src_type is deque:
@@ -405,7 +385,7 @@ def clone_value(val: Any) -> Any:
                         buf[i] = item
                         rem -= 1
                     else:
-                        stack.append((_TASK_CLONE, item, _STORE_DEQUE_SLOT, src_id, i))
+                        stack.append((item, _STORE_DEQUE_SLOT, src_id, i))
                 pending_deques[src_id] = [dst_dq, buf, rem]
             continue
 
@@ -425,18 +405,18 @@ def clone_value(val: Any) -> Any:
                     if type(v) in _PRIMITIVE_TYPES:
                         dst_dict[k] = v
                     else:
-                        stack.append((_TASK_CLONE, v, _STORE_LIST, dst_dict, k))
+                        stack.append((v, _STORE_LIST, dst_dict, k))
                 elif type(v) in _PRIMITIVE_TYPES:
                     entry = [None, v, 1, dst_dict]
                     did = id(entry)
                     pending_dict_entries[did] = entry
-                    stack.append((_TASK_CLONE, k, _STORE_DICT_SLOT, did, 0))
+                    stack.append((k, _STORE_DICT_SLOT, did, 0))
                 else:
                     entry = [None, None, 2, dst_dict]
                     did = id(entry)
                     pending_dict_entries[did] = entry
-                    stack.append((_TASK_CLONE, v, _STORE_DICT_SLOT, did, 1))
-                    stack.append((_TASK_CLONE, k, _STORE_DICT_SLOT, did, 0))
+                    stack.append((v, _STORE_DICT_SLOT, did, 1))
+                    stack.append((k, _STORE_DICT_SLOT, did, 0))
             continue
 
         if src_type is set:
@@ -447,7 +427,7 @@ def clone_value(val: Any) -> Any:
                 if type(item) in _PRIMITIVE_TYPES:
                     dst_set.add(item)
                 else:
-                    stack.append((_TASK_CLONE, item, _STORE_SET, dst_set, None))
+                    stack.append((item, _STORE_SET, dst_set, None))
             continue
 
         if src_type is frozenset:
@@ -468,10 +448,8 @@ def clone_value(val: Any) -> Any:
                     buf[i] = item
                     rem -= 1
                 else:
-                    stack.append(
-                        (_TASK_CLONE, item, _STORE_FROZENSET_SLOT, src_id, i)
-                    )
-            pending_frozensets[src_id] = [buf, rem, [(kind, target, key)]]
+                    stack.append((item, _STORE_FROZENSET_SLOT, src_id, i))
+            pending_immutable[src_id] = [buf, rem, [(kind, target, key)], frozenset]
             continue
 
         node_kind = _node_kind(src)
@@ -497,9 +475,7 @@ def clone_value(val: Any) -> Any:
                 if type(attr_val) in _PRIMITIVE_TYPES:
                     setattr(dst_obj, attr, attr_val)
                 else:
-                    stack.append(
-                        (_TASK_CLONE, attr_val, _STORE_ATTR, dst_obj, attr)
-                    )
+                    stack.append((attr_val, _STORE_ATTR, dst_obj, attr))
             continue
 
         # deepcopy preserves subtypes like NamedTuple (type(src) is not tuple);
@@ -527,6 +503,27 @@ def _primitives_equal(a: Any, b: Any) -> bool:
     return False
 
 
+def _canonicalize_leaf(val: Any, t: type) -> Any:
+    """Canonicalize a non-(tuple, frozenset) hashable value."""
+    if t is bool:
+        return (bool, val)
+    if t is int:
+        return ("num", val)
+    if t is float:
+        return _HAS_NAN if math.isnan(val) else ("num", val)
+    if t in (str, bytes, type(None)):
+        return (t, val)
+    if isinstance(val, bool):
+        return (bool, val)
+    if isinstance(val, int):
+        return ("num", val)
+    if isinstance(val, float):
+        return _HAS_NAN if math.isnan(val) else ("num", val)
+    if _contains_nan(val):
+        return _HAS_NAN
+    return (t, val)
+
+
 def _canonicalize_hashable(val: Any) -> Any:
     """Iteratively wrap hashable keys/elements so bool never collides with int/float.
 
@@ -534,72 +531,30 @@ def _canonicalize_hashable(val: Any) -> Any:
     NaN != NaN semantics consistently across lists, dicts, sets, and frozensets.
     """
     t = type(val)
-    if t is bool:
-        return (bool, val)
-    if t is int:
-        return ("num", val)
-    if t is float:
-        if math.isnan(val):
-            return _HAS_NAN
-        return ("num", val)
-    if t in (str, bytes, type(None)):
-        return (t, val)
-
     if t not in (tuple, frozenset):
-        if isinstance(val, bool):
-            return (bool, val)
-        if isinstance(val, int):
-            return ("num", val)
-        if isinstance(val, float):
-            if math.isnan(val):
-                return _HAS_NAN
-            return ("num", val)
-        if _contains_nan(val):
-            return _HAS_NAN
-        return (t, val)
+        return _canonicalize_leaf(val, t)
 
     out_holder: list[Any] = [None]
     work: list[tuple[Any, ...]] = [(0, val, out_holder, 0)]
     while work:
         step = work.pop()
-        op = step[0]
-        if op == 1:
+        if step[0] == 1:
             _, container_type, buf, parent_buf, parent_idx = step
-            if container_type is tuple:
-                parent_buf[parent_idx] = (tuple, tuple(buf))
-            else:
-                parent_buf[parent_idx] = (frozenset, frozenset(buf))
+            parent_buf[parent_idx] = (container_type, container_type(buf))
             continue
 
         _, item, target_buf, target_idx = step
         it = type(item)
-        if it is bool:
-            target_buf[target_idx] = (bool, item)
-        elif it is int:
-            target_buf[target_idx] = ("num", item)
-        elif it is float:
-            if math.isnan(item):
-                return _HAS_NAN
-            target_buf[target_idx] = ("num", item)
-        elif it in (str, bytes, type(None)):
-            target_buf[target_idx] = (it, item)
-        elif it is tuple or it is frozenset:
+        if it is tuple or it is frozenset:
             buf = [None] * len(item)
             work.append((1, it, buf, target_buf, target_idx))
             for idx, sub in enumerate(item):
                 work.append((0, sub, buf, idx))
-        elif isinstance(item, bool):
-            target_buf[target_idx] = (bool, item)
-        elif isinstance(item, int):
-            target_buf[target_idx] = ("num", item)
-        elif isinstance(item, float):
-            if math.isnan(item):
-                return _HAS_NAN
-            target_buf[target_idx] = ("num", item)
         else:
-            if _contains_nan(item):
+            canon = _canonicalize_leaf(item, it)
+            if canon is _HAS_NAN:
                 return _HAS_NAN
-            target_buf[target_idx] = (it, item)
+            target_buf[target_idx] = canon
 
     return out_holder[0]
 
@@ -688,13 +643,12 @@ def values_equal(a: Any, b: Any) -> bool:
                 continue
             if _contains_nan(cur_a):
                 return False
-            if isinstance(
-                cur_a, (list, tuple, dict, set, frozenset, deque)
-            ) or _node_kind(cur_a) is not None:
-                # Fall through so a contained NaN is seen (NaN != NaN even
-                # for the identical container); ancestors stop cycles.
-                pass
-            else:
+            # Containers/nodes fall through so contained NaN is still rejected
+            # (NaN != NaN even for the identical container); ancestors stop cycles.
+            if not (
+                isinstance(cur_a, (list, tuple, dict, set, frozenset, deque))
+                or _node_kind(cur_a) is not None
+            ):
                 continue
 
         if isinstance(
@@ -1034,11 +988,12 @@ def _safe_repr_impl(
             return _truncate_repr(f"GraphNode({', '.join(parts)})", max_len)
 
         if isinstance(val, (list, tuple, deque)):
-            open_ch, close_ch = (
-                ("[", "]")
-                if isinstance(val, list)
-                else (("(", ")") if isinstance(val, tuple) else ("deque([", "])"))
-            )
+            if isinstance(val, list):
+                open_ch, close_ch = "[", "]"
+            elif isinstance(val, tuple):
+                open_ch, close_ch = "(", ")"
+            else:
+                open_ch, close_ch = "deque([", "])"
             parts = []
             total_len = len(open_ch) + len(close_ch)
             for idx, item in enumerate(val):

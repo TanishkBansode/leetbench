@@ -852,6 +852,7 @@ def test_audit_regressions_tier2_config_spec_cache_and_tier3_standalone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import urllib.request
+
     from leetbench.config_api import Stratum
     from leetbench.datasets.cache import _SafeHFRedirectHandler
     from leetbench.datasets.spec import (
@@ -1082,6 +1083,7 @@ def check(candidate):
 
     # 14. Customized Tier-2 BenchmarkConfig with offline=True propagates offline to validate_dataset
     import dataclasses as _dataclasses
+
     from leetbench import runner as runner_mod
 
     seen_ds_offline: list[bool] = []
@@ -1105,6 +1107,7 @@ def check(candidate):
     # 15. _ingest_jsonl_into_db closes probe connection on corrupt SQLite with force=True
     import json as _json
     import sqlite3 as _sqlite3
+
     from leetbench.datasets.cache import _ingest_jsonl_into_db
 
     corrupt_db = tmp_path / "corrupt.sqlite"

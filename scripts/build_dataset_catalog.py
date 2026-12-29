@@ -196,7 +196,6 @@ def build_catalog(
     dataset_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[int, str]] = set()
     seen_ids: set[int] = set()
     seen_slugs: set[str] = set()
 
@@ -205,10 +204,8 @@ def build_catalog(
         for row in rows:
             qid = int(row["question_id"])
             slug = str(row["task_id"]).strip()
-            pair = (qid, slug)
-            if pair in seen_pairs or qid in seen_ids or slug in seen_slugs:
+            if qid in seen_ids or slug in seen_slugs:
                 continue
-            seen_pairs.add(pair)
             seen_ids.add(qid)
             seen_slugs.add(slug)
 

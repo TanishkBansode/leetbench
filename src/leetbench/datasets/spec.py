@@ -147,7 +147,7 @@ def _ast_eval_literal(node: ast.AST) -> Any:
 
     if isinstance(node, ast.Dict):
         out_dict: dict[Any, Any] = {}
-        for k_node, v_node in zip(node.keys, node.values):
+        for k_node, v_node in zip(node.keys, node.values, strict=True):
             if k_node is None:
                 raise _SkipAssertion()
             try:
@@ -174,24 +174,14 @@ def _ast_eval_literal(node: ast.AST) -> Any:
         fn_name = node.func.id
         if node.keywords:
             raise _SkipAssertion()
-        if fn_name == "list_node":
+        if fn_name in ("list_node", "tree_node"):
             if len(node.args) == 0:
-                return {"__type__": "list_node", "values": []}
+                return {"__type__": fn_name, "values": []}
             if len(node.args) == 1:
                 vals = _ast_eval_literal(node.args[0])
                 if not isinstance(vals, list):
                     raise _SkipAssertion()
-                return {"__type__": "list_node", "values": vals}
-            raise _SkipAssertion()
-
-        if fn_name == "tree_node":
-            if len(node.args) == 0:
-                return {"__type__": "tree_node", "values": []}
-            if len(node.args) == 1:
-                vals = _ast_eval_literal(node.args[0])
-                if not isinstance(vals, list):
-                    raise _SkipAssertion()
-                return {"__type__": "tree_node", "values": vals}
+                return {"__type__": fn_name, "values": vals}
             raise _SkipAssertion()
 
         if fn_name == "float":
@@ -291,6 +281,29 @@ def _extract_candidate_args(
     return []
 
 
+def _extract_assertion_case(
+    lhs: ast.AST,
+    rhs: ast.AST,
+    param_names: Sequence[str],
+    compare_kind: str,
+) -> dict[str, Any] | None:
+    if _is_candidate_call(lhs):
+        assert isinstance(lhs, ast.Call)
+        return {
+            "args": _extract_candidate_args(lhs, param_names),
+            "expected": _ast_eval_literal(rhs),
+            "compare_kind": compare_kind,
+        }
+    if _is_candidate_call(rhs):
+        assert isinstance(rhs, ast.Call)
+        return {
+            "args": _extract_candidate_args(rhs, param_names),
+            "expected": _ast_eval_literal(lhs),
+            "compare_kind": compare_kind,
+        }
+    return None
+
+
 def parse_test_cases(
     test_code: str,
     param_names: Sequence[str] = (),
@@ -318,32 +331,17 @@ def parse_test_cases(
         test_expr = node.test
 
         try:
+            case: dict[str, Any] | None = None
             if (
                 isinstance(test_expr, ast.Compare)
                 and len(test_expr.ops) == 1
                 and isinstance(test_expr.ops[0], ast.Eq)
                 and len(test_expr.comparators) == 1
             ):
-                left = test_expr.left
-                right = test_expr.comparators[0]
-                if _is_candidate_call(left):
-                    assert isinstance(left, ast.Call)
-                    args = _extract_candidate_args(left, param_names)
-                    expected = _ast_eval_literal(right)
-                    cases.append(
-                        {"args": args, "expected": expected, "compare_kind": "eq"}
-                    )
-                    continue
-                if _is_candidate_call(right):
-                    assert isinstance(right, ast.Call)
-                    args = _extract_candidate_args(right, param_names)
-                    expected = _ast_eval_literal(left)
-                    cases.append(
-                        {"args": args, "expected": expected, "compare_kind": "eq"}
-                    )
-                    continue
-
-            if (
+                case = _extract_assertion_case(
+                    test_expr.left, test_expr.comparators[0], param_names, "eq"
+                )
+            elif (
                 isinstance(test_expr, ast.Call)
                 and isinstance(test_expr.func, ast.Name)
                 and test_expr.func.id in ("is_same_list", "is_same_tree")
@@ -355,23 +353,11 @@ def parse_test_cases(
                     if test_expr.func.id == "is_same_list"
                     else "tree_node"
                 )
-                a0, a1 = test_expr.args
-                if _is_candidate_call(a0):
-                    assert isinstance(a0, ast.Call)
-                    args = _extract_candidate_args(a0, param_names)
-                    expected = _ast_eval_literal(a1)
-                    cases.append(
-                        {"args": args, "expected": expected, "compare_kind": cmp_kind}
-                    )
-                    continue
-                if _is_candidate_call(a1):
-                    assert isinstance(a1, ast.Call)
-                    args = _extract_candidate_args(a1, param_names)
-                    expected = _ast_eval_literal(a0)
-                    cases.append(
-                        {"args": args, "expected": expected, "compare_kind": cmp_kind}
-                    )
-                    continue
+                case = _extract_assertion_case(
+                    test_expr.args[0], test_expr.args[1], param_names, cmp_kind
+                )
+            if case is not None:
+                cases.append(case)
         except _SkipAssertion:
             continue
 
@@ -437,7 +423,7 @@ def infer_schema_from_cases(
     names = list(param_names) if len(param_names) == n_params else [f"arg{i}" for i in range(n_params)]
 
     specs: list[dict[str, Any]] = []
-    for idx, (pname, ptype) in enumerate(zip(names, norm_types)):
+    for idx, (pname, ptype) in enumerate(zip(names, norm_types, strict=True)):
         vals = [
             c["args"][idx]
             for c in cases
@@ -777,16 +763,14 @@ def _looks_exponential_problem(
 
 
 def _format_expected_repr(raw_expected: Any, *, max_len: int = 160) -> str:
-    if isinstance(raw_expected, dict) and raw_expected.get("__type__") == "list_node":
-        raw_vals = raw_expected.get("values") or []
-        inner = safe_repr(list(raw_vals), max_len=max(16, max_len - 12))
-        text = f"ListNode({inner})"
-        return text if len(text) <= max_len else text[: max_len - 3] + "..."
-    if isinstance(raw_expected, dict) and raw_expected.get("__type__") == "tree_node":
-        raw_vals = raw_expected.get("values") or []
-        inner = safe_repr(list(raw_vals), max_len=max(16, max_len - 12))
-        text = f"TreeNode({inner})"
-        return text if len(text) <= max_len else text[: max_len - 3] + "..."
+    if isinstance(raw_expected, dict):
+        tag = raw_expected.get("__type__")
+        if tag in ("list_node", "tree_node"):
+            cls_name = "ListNode" if tag == "list_node" else "TreeNode"
+            raw_vals = raw_expected.get("values") or []
+            inner = safe_repr(list(raw_vals), max_len=max(16, max_len - 12))
+            text = f"{cls_name}({inner})"
+            return text if len(text) <= max_len else text[: max_len - 3] + "..."
     return safe_repr(raw_expected, max_len=max_len)
 
 
@@ -865,10 +849,7 @@ def _generate_param_value(
         if "correlated_len_param" in spec:
             target_idx = int(spec["correlated_len_param"])
             target_val = generated_so_far[target_idx]
-            if isinstance(target_val, (list, str)):
-                seq_len = len(target_val)
-            else:
-                seq_len = n
+            seq_len = len(target_val) if isinstance(target_val, (list, str)) else n
             lo = min(int(spec.get("len_min", 1)), max(0, seq_len))
             hi = max(lo, seq_len)
             if stratum == "degenerate":
@@ -995,9 +976,7 @@ class DatasetGenerator:
         validate_stratum(eff_stratum)
 
         specs = self.schema["param_specs"]
-        values: list[Any] = []
-        # Generate sequence / primary vertex-count params before correlated params if needed
-        # Pass 1: allocate placeholders and generate non-correlated params first
+        # Generate non-correlated params first so correlated params can reference them.
         placeholders: list[Any] = [None] * len(specs)
         deferred: list[int] = []
         for idx, sp in enumerate(specs):
@@ -1011,8 +990,7 @@ class DatasetGenerator:
             placeholders[idx] = _generate_param_value(
                 specs[idx], n, rng, eff_stratum, placeholders
             )
-        values = placeholders
-        return tuple(values)
+        return tuple(placeholders)
 
     def to_standalone_source(self) -> tuple[tuple[str, ...], str]:
         """Render clean, closure-free standalone Python source for config.py."""

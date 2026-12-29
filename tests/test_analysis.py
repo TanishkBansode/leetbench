@@ -154,14 +154,14 @@ def test_regression_clamped_intercept_bic_charges_k_2() -> None:
     assert fit.valid is True
     assert fit.b_coeff == 0.0
     weights = [1.0 / yi for yi in y]
-    expected_a = sum(wi * xi * yi for wi, xi, yi in zip(weights, x, y)) / sum(
-        wi * xi * xi for wi, xi in zip(weights, x)
-    )
+    expected_a = sum(
+        wi * xi * yi for wi, xi, yi in zip(weights, x, y, strict=True)
+    ) / sum(wi * xi * xi for wi, xi in zip(weights, x, strict=True))
     assert math.isclose(fit.a_coeff, expected_a, rel_tol=1e-9, abs_tol=1e-9)
     weighted_mse = (
         sum(
             wi * (yi - fit.a_coeff * xi) ** 2
-            for wi, xi, yi in zip(weights, x, y)
+            for wi, xi, yi in zip(weights, x, y, strict=True)
         )
         / sum(weights)
     )
@@ -171,12 +171,12 @@ def test_regression_clamped_intercept_bic_charges_k_2() -> None:
     assert not math.isclose(fit.bic, expected_bic_k1, rel_tol=1e-6, abs_tol=1e-6)
     # nrmse is now the relative RMSE of the (clamped) WLS fit.
     rel_rmse = math.sqrt(
-        sum((yi - fit.a_coeff * xi) ** 2 / yi**2 for xi, yi in zip(x, y)) / m
+        sum((yi - fit.a_coeff * xi) ** 2 / yi**2 for xi, yi in zip(x, y, strict=True)) / m
     )
     assert math.isclose(fit.nrmse, rel_rmse, rel_tol=1e-9, abs_tol=1e-9)
 
     # Also verify via fit_complexity that an O(N) curve whose runner-up is clamped has k=2 BIC.
-    res = fit_complexity(list(zip([int(v) for v in x], y)))
+    res = fit_complexity(list(zip([int(v) for v in x], y, strict=True)))
     assert res.best_fit is not None
     assert res.best_fit.complexity == "O(N)"
     assert res.best_fit.b_coeff == 0.0

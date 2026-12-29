@@ -123,10 +123,10 @@ def _fit_growth_model(
     # by 1/y_i balances relative errors across sizes.
     weights, denoms = _relative_weights(y, mean_y)
     sum_w = sum(weights)
-    sum_wx = sum(wi * xi for wi, xi in zip(weights, x))
-    sum_wy = sum(wi * yi for wi, yi in zip(weights, y))
-    sum_wxx = sum(wi * xi * xi for wi, xi in zip(weights, x))
-    sum_wxy = sum(wi * xi * yi for wi, xi, yi in zip(weights, x, y))
+    sum_wx = sum(wi * xi for wi, xi in zip(weights, x, strict=True))
+    sum_wy = sum(wi * yi for wi, yi in zip(weights, y, strict=True))
+    sum_wxx = sum(wi * xi * xi for wi, xi in zip(weights, x, strict=True))
+    sum_wxy = sum(wi * xi * yi for wi, xi, yi in zip(weights, x, y, strict=True))
 
     if sum_w <= 0.0:
         return ModelFit(
@@ -167,9 +167,12 @@ def _fit_growth_model(
 
     valid = a > 0.0 and math.isfinite(a) and math.isfinite(b)
     y_hat = [a * xi + b for xi in x]
-    sse = sum((yi - yhi) ** 2 for yi, yhi in zip(y, y_hat))
+    sse = sum((yi - yhi) ** 2 for yi, yhi in zip(y, y_hat, strict=True))
     rel_rmse = math.sqrt(
-        sum(((yi - yhi) / denom) ** 2 for yi, yhi, denom in zip(y, y_hat, denoms))
+        sum(
+            ((yi - yhi) / denom) ** 2
+            for yi, yhi, denom in zip(y, y_hat, denoms, strict=True)
+        )
         / m
     )
     # Primary error metric / ranking field: relative RMSE (kept in the
@@ -181,7 +184,8 @@ def _fit_growth_model(
     # the weighted MSE actually minimized. Still charged k=2 even when the
     # intercept was clamped, matching the previous convention.
     weighted_mse = (
-        sum(wi * (yi - yhi) ** 2 for wi, yi, yhi in zip(weights, y, y_hat)) / sum_w
+        sum(wi * (yi - yhi) ** 2 for wi, yi, yhi in zip(weights, y, y_hat, strict=True))
+        / sum_w
     )
     k = 2
     bic = m * math.log(max(weighted_mse, 1e-18)) + k * math.log(m)
@@ -236,7 +240,8 @@ def _classify_medians(
     o1_weights, o1_denoms = _relative_weights(y, mean_y)
     o1_sum_w = sum(o1_weights)
     o1_weighted_mse = (
-        sum(wi * (yi - mean_y) ** 2 for wi, yi in zip(o1_weights, y)) / o1_sum_w
+        sum(wi * (yi - mean_y) ** 2 for wi, yi in zip(o1_weights, y, strict=True))
+        / o1_sum_w
         if o1_sum_w > 0.0
         else 0.0
     )
@@ -246,7 +251,8 @@ def _classify_medians(
         complexity="O(1)",
         r2=None,
         nrmse=math.sqrt(
-            sum(((yi - mean_y) / denom) ** 2 for yi, denom in zip(y, o1_denoms)) / m
+            sum(((yi - mean_y) / denom) ** 2 for yi, denom in zip(y, o1_denoms, strict=True))
+            / m
         ),
         bic=m * math.log(max(o1_weighted_mse, 1e-18)) + 1 * math.log(m),
         a_coeff=0.0,
@@ -286,17 +292,20 @@ def _classify_medians(
         ),
         (
             "O(N log N)",
-            [float(n) * log_n for n, log_n in zip(sizes_used, log2_n)],
+            [float(n) * log_n for n, log_n in zip(sizes_used, log2_n, strict=True)],
             True,
         ),
         (
             "O(N log^2 N)",
-            [float(n) * log_n * log_n for n, log_n in zip(sizes_used, log2_n)],
+            [
+                float(n) * log_n * log_n
+                for n, log_n in zip(sizes_used, log2_n, strict=True)
+            ],
             True,
         ),
         (
             "O(N sqrt N)",
-            [float(n) * sqrt_v for n, sqrt_v in zip(sizes_used, sqrt_n)],
+            [float(n) * sqrt_v for n, sqrt_v in zip(sizes_used, sqrt_n, strict=True)],
             True,
         ),
         (
@@ -318,7 +327,7 @@ def _classify_medians(
             "O(N*2^N)",
             [
                 min(float(n) * pow2_v, 1e18)
-                for n, pow2_v in zip(sizes_used, pow2_n)
+                for n, pow2_v in zip(sizes_used, pow2_n, strict=True)
             ],
             allow_exponential,
         ),
@@ -578,7 +587,8 @@ def _fit_complexity_impl(
 
     if sorted_iqrs is not None and len(sorted_iqrs) > 0:
         noise_ratios = [
-            max(0.0, iqr) / max(med, 1e-9) for iqr, med in zip(sorted_iqrs, y)
+            max(0.0, iqr) / max(med, 1e-9)
+            for iqr, med in zip(sorted_iqrs, y, strict=True)
         ]
         median_noise = statistics.median(noise_ratios)
         if median_noise > 0.35:
@@ -844,10 +854,11 @@ def _expr_is_non_hash_container(expr: ast.expr | None) -> bool:
         return False
     if isinstance(expr, (ast.List, ast.ListComp, ast.Tuple, ast.GeneratorExp)):
         return True
-    if isinstance(expr, ast.Call):
-        if isinstance(expr.func, ast.Name) and expr.func.id in _LIST_OR_SEQ_RESET_CALLS:
-            return True
-    return False
+    return (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in _LIST_OR_SEQ_RESET_CALLS
+    )
 
 
 def _expr_is_known_non_hash_container(
@@ -870,9 +881,12 @@ def _expr_is_known_non_hash_container(
         return _node_symbol(expr) not in hash_vars
     if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
         return True
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
-        if expr.func.attr == "copy":
-            return not _expr_is_hash_container(expr.func.value, hash_vars)
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "copy"
+    ):
+        return not _expr_is_hash_container(expr.func.value, hash_vars)
     return False
 
 
@@ -1078,7 +1092,7 @@ class _ScopeAnalyzer(ast.NodeVisitor):
             and isinstance(value, (ast.Tuple, ast.List))
             and len(target.elts) == len(value.elts)
         ):
-            for elt_target, elt_value in zip(target.elts, value.elts):
+            for elt_target, elt_value in zip(target.elts, value.elts, strict=True):
                 self._update_target_binding(elt_target, elt_value)
             return
         if isinstance(target, ast.Starred):
@@ -1128,7 +1142,7 @@ class _ScopeAnalyzer(ast.NodeVisitor):
             and isinstance(value, (ast.Tuple, ast.List))
             and len(target.elts) == len(value.elts)
         ):
-            for elt_target, elt_value in zip(target.elts, value.elts):
+            for elt_target, elt_value in zip(target.elts, value.elts, strict=True):
                 self._update_str_binding(elt_target, elt_value, is_augassign=is_augassign)
             return
         if isinstance(target, ast.Starred):
@@ -1221,7 +1235,7 @@ class _ScopeAnalyzer(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_function(node)
 
-    def visit_For(self, node: ast.For) -> None:
+    def _visit_for_loop(self, node: ast.For | ast.AsyncFor) -> None:
         self.visit(node.iter)
         self._loop_depth += 1
         try:
@@ -1233,17 +1247,11 @@ class _ScopeAnalyzer(ast.NodeVisitor):
         finally:
             self._loop_depth -= 1
 
+    def visit_For(self, node: ast.For) -> None:
+        self._visit_for_loop(node)
+
     def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        self.visit(node.iter)
-        self._loop_depth += 1
-        try:
-            self.visit(node.target)
-            for stmt in node.body:
-                self.visit(stmt)
-            for stmt in node.orelse:
-                self.visit(stmt)
-        finally:
-            self._loop_depth -= 1
+        self._visit_for_loop(node)
 
     def visit_While(self, node: ast.While) -> None:
         self._loop_depth += 1
@@ -1418,16 +1426,15 @@ class _ScopeAnalyzer(ast.NodeVisitor):
                 )
             ):
                 scan_name = func.attr
-            elif isinstance(func, ast.Name) and func.id == "sum":
-                if len(node.args) >= 1 and not _is_small_constant_membership_container(
-                    node.args[0]
-                ):
-                    scan_name = "sum"
-            elif isinstance(func, ast.Name) and func.id in ("min", "max"):
-                if len(node.args) == 1 and not _is_small_constant_membership_container(
-                    node.args[0]
-                ):
-                    scan_name = func.id
+            elif (
+                isinstance(func, ast.Name)
+                and (
+                    (func.id == "sum" and len(node.args) >= 1)
+                    or (func.id in ("min", "max") and len(node.args) == 1)
+                )
+                and not _is_small_constant_membership_container(node.args[0])
+            ):
+                scan_name = func.id
             if scan_name is not None:
                 self._emit(
                     code="LOOP_LINEAR_SCAN",
@@ -1461,30 +1468,27 @@ class _ScopeAnalyzer(ast.NodeVisitor):
 
         # 5. LOOP_COPY (copy.copy, copy.deepcopy, .copy(), list(x))
         if in_loop:
-            is_copy_call = False
-            if (
-                isinstance(func, ast.Attribute)
-                and isinstance(func.value, ast.Name)
-                and func.value.id == "copy"
-                and func.attr in ("copy", "deepcopy")
-            ):
-                is_copy_call = True
-            elif isinstance(func, ast.Name) and func.id in ("copy", "deepcopy"):
-                is_copy_call = True
-            elif (
-                isinstance(func, ast.Attribute)
-                and func.attr == "copy"
-                and not node.args
-                and not node.keywords
-            ):
-                is_copy_call = True
-            elif (
-                isinstance(func, ast.Name)
-                and func.id == "list"
-                and len(node.args) == 1
-                and not node.keywords
-            ):
-                is_copy_call = True
+            is_copy_call = (
+                (
+                    isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "copy"
+                    and func.attr in ("copy", "deepcopy")
+                )
+                or (isinstance(func, ast.Name) and func.id in ("copy", "deepcopy"))
+                or (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "copy"
+                    and not node.args
+                    and not node.keywords
+                )
+                or (
+                    isinstance(func, ast.Name)
+                    and func.id == "list"
+                    and len(node.args) == 1
+                    and not node.keywords
+                )
+            )
 
             if is_copy_call:
                 self._emit(
@@ -1565,22 +1569,23 @@ class _ScopeAnalyzer(ast.NodeVisitor):
     def visit_Compare(self, node: ast.Compare) -> None:
         if self._loop_depth > 0:
             hvars = self._effective_hash_vars()
-            for op, comparator in zip(node.ops, node.comparators):
-                if isinstance(op, (ast.In, ast.NotIn)):
-                    if not _expr_is_membership_exempt(comparator, hvars):
-                        self._emit(
-                            code="LOOP_LINEAR_MEMBERSHIP",
-                            severity="warning",
-                            node=node,
-                            symbol=_node_symbol(comparator),
-                            message=(
-                                "Membership check ('in' / 'not in') inside a loop may scan linearly in O(N)."
-                            ),
-                            explanation=(
-                                "Checking membership in a list, tuple, or unrecognized variable takes O(N) time "
-                                "per iteration. Convert the target to a set or dict when order/duplicates allow."
-                            ),
-                        )
+            for op, comparator in zip(node.ops, node.comparators, strict=True):
+                if isinstance(op, (ast.In, ast.NotIn)) and not _expr_is_membership_exempt(
+                    comparator, hvars
+                ):
+                    self._emit(
+                        code="LOOP_LINEAR_MEMBERSHIP",
+                        severity="warning",
+                        node=node,
+                        symbol=_node_symbol(comparator),
+                        message=(
+                            "Membership check ('in' / 'not in') inside a loop may scan linearly in O(N)."
+                        ),
+                        explanation=(
+                            "Checking membership in a list, tuple, or unrecognized variable takes O(N) time "
+                            "per iteration. Convert the target to a set or dict when order/duplicates allow."
+                        ),
+                    )
         self.generic_visit(node)
 
     def _visit_comprehension(
@@ -1655,19 +1660,22 @@ class _ScopeAnalyzer(ast.NodeVisitor):
         self._visit_comprehension(node, [node.elt], allocation_label=None)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
-        if self._loop_depth > 0 and isinstance(node.op, ast.Mult):
-            if isinstance(node.left, ast.List) or isinstance(node.right, ast.List):
-                self._emit(
-                    code="LOOP_ALLOCATION",
-                    severity="info",
-                    node=node,
-                    symbol=_node_symbol(node),
-                    message="List repetition allocation ([...] * n) inside a loop.",
-                    explanation=(
-                        "Allocating a new list inside each loop iteration increases memory traffic; "
-                        "consider reusing a pre-allocated buffer if size is fixed."
-                    ),
-                )
+        if (
+            self._loop_depth > 0
+            and isinstance(node.op, ast.Mult)
+            and (isinstance(node.left, ast.List) or isinstance(node.right, ast.List))
+        ):
+            self._emit(
+                code="LOOP_ALLOCATION",
+                severity="info",
+                node=node,
+                symbol=_node_symbol(node),
+                message="List repetition allocation ([...] * n) inside a loop.",
+                explanation=(
+                    "Allocating a new list inside each loop iteration increases memory traffic; "
+                    "consider reusing a pre-allocated buffer if size is fixed."
+                ),
+            )
         self.generic_visit(node)
 
 

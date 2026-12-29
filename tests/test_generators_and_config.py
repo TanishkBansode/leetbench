@@ -271,7 +271,7 @@ def test_discover_config_priority_conflicts_git_boundary_and_missing(
     other_dir.mkdir()
     other_sol = _write_py(other_dir, "sol_b.py", "class Solution:\n    def f(self, x): return x\n")
     _write_py(other_dir, "config.py", "def generate(n, rng): return (n,)\n")
-    with pytest.raises(ConfigValidationError, match="Multiple config.py"):
+    with pytest.raises(ConfigValidationError, match=r"Multiple config\.py"):
         discover_config([sol_file, other_sol], start_dir=cwd_dir)
 
     # 3. CWD fallback when solution dir has no config.py

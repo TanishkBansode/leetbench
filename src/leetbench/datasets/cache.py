@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -37,11 +38,8 @@ def _validate_split(split: str) -> str:
 
 def _is_allowed_hf_redirect_host(host: str) -> bool:
     h = host.lower().rstrip(".")
-    return (
-        h == ALLOWED_DOWNLOAD_HOST
-        or h.endswith(f".{ALLOWED_DOWNLOAD_HOST}")
-        or h == "hf.co"
-        or h.endswith(".hf.co")
+    return h in (ALLOWED_DOWNLOAD_HOST, "hf.co") or h.endswith(
+        (f".{ALLOWED_DOWNLOAD_HOST}", ".hf.co")
     )
 
 
@@ -155,27 +153,30 @@ def _remove_corrupt_db_files(db_path: Path) -> None:
         candidate.unlink(missing_ok=True)
 
 
+@contextlib.contextmanager
+def _open_db(db_path: Path):
+    conn = _connect(db_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def is_split_cached(split: str) -> bool:
     """Return True iff the given split has completed atomic ingestion in cache.sqlite."""
     _validate_split(split)
     db_path = get_cache_db_path()
     if not db_path.is_file():
         return False
-    conn: sqlite3.Connection | None = None
     try:
-        conn = _connect(db_path)
-        row = conn.execute(
-            "SELECT value FROM meta WHERE key = ?",
-            (f"split_ready:{split}",),
-        ).fetchone()
-        return row is not None and row[0] == "1"
-    except sqlite3.OperationalError:
-        return False
+        with _open_db(db_path) as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (f"split_ready:{split}",),
+            ).fetchone()
+            return row is not None and row[0] == "1"
     except sqlite3.DatabaseError:
         return False
-    finally:
-        if conn is not None:
-            conn.close()
 
 
 def _resolve_local_split_file(split: str) -> Path | None:
@@ -229,71 +230,53 @@ def _ingest_jsonl_into_db(
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if force and db_path.is_file():
-        probe: sqlite3.Connection | None = None
+        corrupt = False
         try:
-            probe = _connect(db_path)
-            probe.execute("PRAGMA schema_version").fetchone()
+            with _open_db(db_path) as probe:
+                probe.execute("PRAGMA schema_version").fetchone()
         except sqlite3.DatabaseError:
-            if probe is not None:
-                probe.close()
-                probe = None
+            corrupt = True
+        if corrupt:
             _remove_corrupt_db_files(db_path)
-        finally:
-            if probe is not None:
-                probe.close()
 
-    conn: sqlite3.Connection | None = None
-    in_tx = False
     try:
-        conn = _connect(db_path)
-        conn.execute("PRAGMA busy_timeout = 30000")
-        conn.execute("BEGIN IMMEDIATE")
-        in_tx = True
-        _ensure_schema(conn)
-        if force:
-            conn.execute("DELETE FROM problems WHERE split = ?", (split,))
-            conn.execute("DELETE FROM meta WHERE key = ?", (f"split_ready:{split}",))
-        # ON CONFLICT updates only the listed columns, so an existing
-        # inferred_schema_json is preserved implicitly (it is absent
-        # from both the INSERT column list and the UPDATE SET clause).
-        conn.executemany(
-            """
-            INSERT INTO problems (
-                slug, question_id, split, starter_code, entry_point, test_code
+        with _open_db(db_path) as conn:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("BEGIN IMMEDIATE")
+            _ensure_schema(conn)
+            if force:
+                conn.execute("DELETE FROM problems WHERE split = ?", (split,))
+                conn.execute("DELETE FROM meta WHERE key = ?", (f"split_ready:{split}",))
+            # ON CONFLICT updates only the listed columns, so an existing
+            # inferred_schema_json is preserved implicitly (it is absent
+            # from both the INSERT column list and the UPDATE SET clause).
+            conn.executemany(
+                """
+                INSERT INTO problems (
+                    slug, question_id, split, starter_code, entry_point, test_code
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    question_id = excluded.question_id,
+                    split = excluded.split,
+                    starter_code = excluded.starter_code,
+                    entry_point = excluded.entry_point,
+                    test_code = excluded.test_code
+                """,
+                rows_to_insert,
             )
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(slug) DO UPDATE SET
-                question_id = excluded.question_id,
-                split = excluded.split,
-                starter_code = excluded.starter_code,
-                entry_point = excluded.entry_point,
-                test_code = excluded.test_code
-            """,
-            rows_to_insert,
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')",
-            (f"split_ready:{split}",),
-        )
-        conn.execute("COMMIT")
-        in_tx = False
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')",
+                (f"split_ready:{split}",),
+            )
+            try:
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
     except sqlite3.DatabaseError as exc:
-        if conn is not None and in_tx:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
         raise ConfigValidationError(f"{_CORRUPT_CACHE_HINT} ({exc})") from exc
-    except Exception:
-        if conn is not None and in_tx:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-        raise
-    finally:
-        if conn is not None:
-            conn.close()
 
     return len(rows_to_insert)
 
@@ -310,22 +293,18 @@ def ensure_split_cached(
     db_path = get_cache_db_path()
 
     if not force and db_path.is_file():
-        conn: sqlite3.Connection | None = None
         try:
-            conn = _connect(db_path)
-            row = conn.execute(
-                "SELECT value FROM meta WHERE key = ?",
-                (f"split_ready:{split}",),
-            ).fetchone()
-            if row is not None and row[0] == "1":
-                return db_path
+            with _open_db(db_path) as conn:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key = ?",
+                    (f"split_ready:{split}",),
+                ).fetchone()
+                if row is not None and row[0] == "1":
+                    return db_path
         except sqlite3.OperationalError:
             pass
         except sqlite3.DatabaseError as exc:
             raise ConfigValidationError(f"{_CORRUPT_CACHE_HINT} ({exc})") from exc
-        finally:
-            if conn is not None:
-                conn.close()
 
     dataset_dir_env = os.environ.get("LEETBENCH_DATASET_DIR", "").strip()
     local_file = _resolve_local_split_file(split)
@@ -406,50 +385,42 @@ def sync_dataset_cache(
             progress=progress,
             offline=offline,
         )
-        conn: sqlite3.Connection | None = None
         try:
-            conn = _connect(db_path)
-            row = conn.execute(
-                "SELECT COUNT(*) FROM problems WHERE split = ?",
-                (split,),
-            ).fetchone()
-            counts[split] = int(row[0]) if row is not None else 0
+            with _open_db(db_path) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM problems WHERE split = ?",
+                    (split,),
+                ).fetchone()
+                counts[split] = int(row[0]) if row is not None else 0
         except sqlite3.DatabaseError as exc:
             raise ConfigValidationError(f"{_CORRUPT_CACHE_HINT} ({exc})") from exc
-        finally:
-            if conn is not None:
-                conn.close()
     return counts
 
 
 def _query_problem_row(db_path: Path, slug: str) -> dict[str, Any] | None:
-    conn: sqlite3.Connection | None = None
     try:
-        conn = _connect(db_path)
-        row = conn.execute(
-            """
-            SELECT slug, question_id, split, starter_code, entry_point, test_code, inferred_schema_json
-            FROM problems
-            WHERE slug = ?
-            """,
-            (slug,),
-        ).fetchone()
-        if row is None:
-            return None
-        return {
-            "slug": row[0],
-            "question_id": int(row[1]),
-            "split": row[2],
-            "starter_code": row[3],
-            "entry_point": row[4],
-            "test_code": row[5],
-            "inferred_schema_json": row[6],
-        }
+        with _open_db(db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT slug, question_id, split, starter_code, entry_point, test_code, inferred_schema_json
+                FROM problems
+                WHERE slug = ?
+                """,
+                (slug,),
+            ).fetchone()
     except sqlite3.DatabaseError as exc:
         raise ConfigValidationError(f"{_CORRUPT_CACHE_HINT} ({exc})") from exc
-    finally:
-        if conn is not None:
-            conn.close()
+    if row is None:
+        return None
+    return {
+        "slug": row[0],
+        "question_id": int(row[1]),
+        "split": row[2],
+        "starter_code": row[3],
+        "entry_point": row[4],
+        "test_code": row[5],
+        "inferred_schema_json": row[6],
+    }
 
 
 def get_cached_problem(
@@ -467,17 +438,13 @@ def get_cached_problem(
             db_path = get_cache_db_path()
             if db_path.is_file():
                 # Surface DatabaseError immediately if cache file is corrupted.
-                conn: sqlite3.Connection | None = None
                 try:
-                    conn = _connect(db_path)
-                    conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+                    with _open_db(db_path) as conn:
+                        conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
                 except sqlite3.OperationalError:
                     pass
                 except sqlite3.DatabaseError as exc:
                     raise ConfigValidationError(f"{_CORRUPT_CACHE_HINT} ({exc})") from exc
-                finally:
-                    if conn is not None:
-                        conn.close()
             if not fetch_dataset:
                 raise ConfigValidationError(
                     f"Dataset split {split!r} is not cached locally. "
@@ -525,26 +492,19 @@ def save_inferred_schema(slug: str, schema_json: str) -> None:
     db_path = get_cache_db_path()
     if not db_path.is_file():
         return
-    conn: sqlite3.Connection | None = None
-    in_tx = False
     try:
-        conn = _connect(db_path)
-        conn.execute("PRAGMA busy_timeout = 30000")
-        conn.execute("BEGIN IMMEDIATE")
-        in_tx = True
-        conn.execute(
-            "UPDATE problems SET inferred_schema_json = ? WHERE slug = ?",
-            (schema_json, slug),
-        )
-        conn.execute("COMMIT")
-        in_tx = False
-    except sqlite3.DatabaseError as exc:
-        if conn is not None and in_tx:
+        with _open_db(db_path) as conn:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
+                conn.execute(
+                    "UPDATE problems SET inferred_schema_json = ? WHERE slug = ?",
+                    (schema_json, slug),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+    except sqlite3.DatabaseError as exc:
         raise ConfigValidationError(f"{_CORRUPT_CACHE_HINT} ({exc})") from exc
-    finally:
-        if conn is not None:
-            conn.close()

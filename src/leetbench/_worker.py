@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import contextlib
 import cProfile
 import functools
@@ -12,8 +13,10 @@ import math
 import os
 import pstats
 import random
+import signal
 import statistics
 import sys
+import threading
 import time
 import traceback
 import tracemalloc
@@ -22,7 +25,9 @@ from pathlib import Path
 from typing import Any, Final
 
 from leetbench.discovery import (
+    _accepts_arity,
     _apply_unordered_to_loaded,
+    clear_loaded_module_cache,
     load_config,
     load_config_ref,
     load_solution,
@@ -37,8 +42,16 @@ from leetbench.models import (
 from leetbench.structures import clone_value, safe_repr, values_equal
 
 _TARGET_BATCH_NS: Final[float] = 1_000_000.0
+_CALIBRATION_EARLY_EXIT_NS: Final[float] = 4.0 * _TARGET_BATCH_NS
 _MAX_REPS: Final[int] = 512
 _MAX_PREP_NS_PER_SAMPLE: Final[float] = 25_000_000.0
+_MAX_ERROR_TEXT_BYTES: Final[int] = 65_536
+_TRUNCATION_SUFFIX: Final[str] = "\n... [truncated]"
+_TRACKED_SIGNALS: Final[tuple[int, ...]] = (
+    signal.SIGINT,
+    signal.SIGTERM,
+    *((signal.SIGALRM,) if hasattr(signal, "SIGALRM") else ()),
+)
 # Distinct instances (seeds 0..k-1) used only to calibrate inner reps. Timing
 # samples themselves reuse instance 0 (see _run_measure_single), but
 # calibration must not trust that single instance: it can be an early-exit
@@ -54,26 +67,48 @@ def derive_case_seed(
     case_index: int = 0,
 ) -> int:
     """Derive a cross-process deterministic seed using SHA-256."""
-    payload = f"{base_seed}:{size}:{stratum}:{case_index}".encode("utf-8")
+    payload = f"{base_seed}:{size}:{stratum}:{case_index}".encode()
     digest = hashlib.sha256(payload).digest()
     return int.from_bytes(digest[:8], "big")
 
 
-def _write_status(status_path: Path, stage: str, size: int, stratum: str) -> None:
-    payload = json.dumps({"stage": stage, "size": size, "stratum": stratum})
-    tmp_path = status_path.with_name(f".{status_path.name}.tmp")
-    with tmp_path.open("w", encoding="utf-8") as fh:
-        fh.write(payload)
-        fh.flush()
-    os.replace(tmp_path, status_path)
-
-
-def _write_result(result_path: Path, payload: dict[str, Any]) -> None:
-    tmp_path = result_path.with_name(f".{result_path.name}.tmp")
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp")
     with tmp_path.open("w", encoding="utf-8") as fh:
         json.dump(payload, fh)
         fh.flush()
-    os.replace(tmp_path, result_path)
+    os.replace(tmp_path, path)
+
+
+def _write_status(status_path: Path, stage: str, size: int, stratum: str) -> None:
+    _write_json_atomic(status_path, {"stage": stage, "size": size, "stratum": stratum})
+
+
+def _write_result(result_path: Path, payload: dict[str, Any]) -> None:
+    _write_json_atomic(result_path, payload)
+
+
+def _make_mismatch(
+    *,
+    size: int,
+    stratum: str,
+    case_idx: int,
+    case_seed: int,
+    orig_inputs: tuple[Any, ...],
+    output_a_repr: str,
+    output_b_repr: str,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "size": size,
+        "stratum": stratum,
+        "case_index": case_idx,
+        "seed": case_seed,
+        "inputs_repr": safe_repr(orig_inputs),
+        "output_a_repr": output_a_repr,
+        "output_b_repr": output_b_repr,
+        "reason": reason,
+    }
 
 
 def _validate_args_for_solution(
@@ -150,10 +185,6 @@ def _positional_arity_info(fn: Any) -> tuple[int, int | None]:
         elif param.kind == inspect.Parameter.VAR_POSITIONAL:
             has_varargs = True
     return min_pos, (None if has_varargs else total_pos)
-
-
-def _accepts_arity(min_pos: int, max_pos: int | None, n: int) -> bool:
-    return min_pos <= n and (max_pos is None or max_pos >= n)
 
 
 def _call_validate(
@@ -348,19 +379,19 @@ def _run_validate_single(req: dict[str, Any], status_path: Path) -> dict[str, An
             ) from exc
 
         if not valid:
-            mismatch = {
-                "size": size,
-                "stratum": stratum,
-                "case_index": case_idx,
-                "seed": case_seed,
-                "inputs_repr": safe_repr(orig_inputs),
-                "output_a_repr": safe_repr(out if out is not None else final_inputs),
-                "output_b_repr": "",
-                "reason": (
+            mismatch = _make_mismatch(
+                size=size,
+                stratum=stratum,
+                case_idx=case_idx,
+                case_seed=case_seed,
+                orig_inputs=orig_inputs,
+                output_a_repr=safe_repr(out if out is not None else final_inputs),
+                output_b_repr="",
+                reason=(
                     f"Validation failed for {label} at size={size}, "
                     f"stratum={stratum!r}, case={case_idx}"
                 ),
-            }
+            )
             raise _WorkerMismatchError(mismatch, mismatch["reason"])
 
     return {"ok": True, "cases_validated": cases_per_stratum}
@@ -498,10 +529,8 @@ def _clear_method_caches(solution_cls: Any) -> None:
                 cache_clear = getattr(candidate, "cache_clear", None)
                 if callable(cache_clear) and id(candidate) not in cleared:
                     cleared.add(id(candidate))
-                    try:
+                    with contextlib.suppress(Exception):
                         cache_clear()
-                    except Exception:
-                        pass
 
 
 def _probe_mutates_input(
@@ -645,26 +674,44 @@ def _calibrate_reps_for_instances(
 ) -> tuple[int, float, float]:
     """Calibrate reps from the median per-call time across probe instances.
 
-    Each probe instance is timed ``max(warmup, 1)`` times; the median over
-    all probes (instances x repetitions) is robust to one atypical instance
-    in either direction, unlike calibrating on instance 0 alone.
+    Runs round 0 across all probe instances first; ``warmup`` rounds beyond
+    round 0 are short-circuited once the round-0 median is
+    ``>= _CALIBRATION_EARLY_EXIT_NS`` (4 ms). Otherwise runs all
+    ``max(warmup, 1)`` rounds so the median over all probes (instances x
+    repetitions) stays robust to one atypical instance.
     """
     _write_status(status_path, label, size, stratum)
     n_probe = max(warmup, 1)
     prep_samples: list[float] = []
     call_samples: list[float] = []
     for probe_args in probe_args_list:
-        for _ in range(n_probe):
-            prep_ns, call_ns = _probe_once(
-                sol,
-                probe_args,
-                label=label,
-                size=size,
-                stratum=stratum,
-                status_path=status_path,
-            )
-            prep_samples.append(prep_ns)
-            call_samples.append(call_ns)
+        prep_ns, call_ns = _probe_once(
+            sol,
+            probe_args,
+            label=label,
+            size=size,
+            stratum=stratum,
+            status_path=status_path,
+        )
+        prep_samples.append(prep_ns)
+        call_samples.append(call_ns)
+    if (
+        n_probe > 1
+        and call_samples
+        and float(statistics.median(call_samples)) < _CALIBRATION_EARLY_EXIT_NS
+    ):
+        for _ in range(n_probe - 1):
+            for probe_args in probe_args_list:
+                prep_ns, call_ns = _probe_once(
+                    sol,
+                    probe_args,
+                    label=label,
+                    size=size,
+                    stratum=stratum,
+                    status_path=status_path,
+                )
+                prep_samples.append(prep_ns)
+                call_samples.append(call_ns)
     est_call_ns = float(statistics.median(call_samples))
     est_prep_ns = float(statistics.median(prep_samples))
     reps = _compute_reps(est_call_ns, est_prep_ns)
@@ -683,9 +730,12 @@ def _calibrate_pair_reps(
 ) -> tuple[int, int]:
     """Pair calibration across probe instances, alternating A/B order.
 
-    The prep estimate stays the per-call clone+construct median even when
-    inner reps later reuse one clone: it is a conservative upper bound for
-    the reusable case, so the prep cap remains safe in both branches.
+    Runs round 0 across all probe instances first; for each solution,
+    ``warmup`` rounds beyond round 0 are short-circuited once its round-0
+    median is ``>= _CALIBRATION_EARLY_EXIT_NS`` (4 ms). The prep estimate
+    stays the per-call clone+construct median even when inner reps later
+    reuse one clone: it is a conservative upper bound for the reusable case,
+    so the prep cap remains safe.
     """
     n_probe = max(warmup, 1)
     prep_a_samples: list[float] = []
@@ -693,33 +743,57 @@ def _calibrate_pair_reps(
     prep_b_samples: list[float] = []
     call_b_samples: list[float] = []
     probe_idx = 0
+
+    def _run_probe_step(probe_args: tuple[Any, ...], order: tuple[str, ...]) -> None:
+        for label_code in order:
+            if label_code == "A":
+                prep_ns, call_ns = _probe_once(
+                    sol_a,
+                    probe_args,
+                    label="solution_a",
+                    size=size,
+                    stratum=stratum,
+                    status_path=status_path,
+                )
+                prep_a_samples.append(prep_ns)
+                call_a_samples.append(call_ns)
+            else:
+                prep_ns, call_ns = _probe_once(
+                    sol_b,
+                    probe_args,
+                    label="solution_b",
+                    size=size,
+                    stratum=stratum,
+                    status_path=status_path,
+                )
+                prep_b_samples.append(prep_ns)
+                call_b_samples.append(call_ns)
+
     for probe_args in probe_args_list:
-        for _ in range(n_probe):
-            order = ("A", "B") if (probe_idx % 2 == 0) else ("B", "A")
-            probe_idx += 1
-            for label_code in order:
-                if label_code == "A":
-                    prep_ns, call_ns = _probe_once(
-                        sol_a,
-                        probe_args,
-                        label="solution_a",
-                        size=size,
-                        stratum=stratum,
-                        status_path=status_path,
-                    )
-                    prep_a_samples.append(prep_ns)
-                    call_a_samples.append(call_ns)
-                else:
-                    prep_ns, call_ns = _probe_once(
-                        sol_b,
-                        probe_args,
-                        label="solution_b",
-                        size=size,
-                        stratum=stratum,
-                        status_path=status_path,
-                    )
-                    prep_b_samples.append(prep_ns)
-                    call_b_samples.append(call_ns)
+        order: tuple[str, ...] = ("A", "B") if (probe_idx % 2 == 0) else ("B", "A")
+        probe_idx += 1
+        _run_probe_step(probe_args, order)
+
+    if n_probe > 1:
+        need_more_a = (
+            bool(call_a_samples)
+            and float(statistics.median(call_a_samples)) < _CALIBRATION_EARLY_EXIT_NS
+        )
+        need_more_b = (
+            bool(call_b_samples)
+            and float(statistics.median(call_b_samples)) < _CALIBRATION_EARLY_EXIT_NS
+        )
+        if need_more_a or need_more_b:
+            for _ in range(n_probe - 1):
+                for probe_args in probe_args_list:
+                    if need_more_a and need_more_b:
+                        order = ("A", "B") if (probe_idx % 2 == 0) else ("B", "A")
+                        probe_idx += 1
+                    elif need_more_a:
+                        order = ("A",)
+                    else:
+                        order = ("B",)
+                    _run_probe_step(probe_args, order)
 
     est_a_ns = float(statistics.median(call_a_samples))
     est_prep_a_ns = float(statistics.median(prep_a_samples))
@@ -778,7 +852,7 @@ def _time_batched_sample(
     gc.disable()
     try:
         t0 = time.perf_counter_ns()
-        for fn, call_args in zip(methods, batches):
+        for fn, call_args in zip(methods, batches, strict=True):
             fn(*call_args)
         t1 = time.perf_counter_ns()
     except Exception as exc:
@@ -916,13 +990,13 @@ def _run_opcodes_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
             call_args = clone_value(base_args)
             opcode_count = 0
 
-            def _local_trace(frame: Any, event: str, arg: Any) -> Any:
+            def _local_trace(_frame: Any, event: str, _arg: Any) -> Any:
                 nonlocal opcode_count
                 if event == "opcode":
                     opcode_count += 1
                 return _local_trace
 
-            def _global_trace(frame: Any, event: str, arg: Any) -> Any:
+            def _global_trace(frame: Any, event: str, _arg: Any) -> Any:
                 if event == "call" and _is_solution_code(frame.f_code):
                     frame.f_trace_opcodes = True
                     frame.f_trace_lines = False
@@ -1038,33 +1112,25 @@ def _run_opcodes_single(req: dict[str, Any], status_path: Path) -> dict[str, Any
             if code is not None and _is_solution_code(code):
                 _register_tree(code)
 
-        def _on_instruction(code: Any, offset: Any, *rest: Any) -> None:
+        def _on_instruction(_code: Any, _offset: Any, *_rest: Any) -> None:
             nonlocal mon_count
             mon_count += 1
 
-        def _on_call(code: Any, offset: Any, callable_obj: Any = None, *rest: Any) -> None:
-            try:
+        def _on_call(_code: Any, _offset: Any, callable_obj: Any = None, *_rest: Any) -> None:
+            with contextlib.suppress(Exception):
                 _register_callable(callable_obj)
-            except Exception:
-                pass
 
         def _cleanup() -> None:
             if tool is None:
                 return
             for code in list(registered):
-                try:
+                with contextlib.suppress(Exception):
                     _set_local(code, 0)
-                except Exception:
-                    pass
             for event in (events_instruction, events_call):
-                try:
+                with contextlib.suppress(Exception):
                     monitoring.register_callback(tool, event, None)
-                except Exception:
-                    pass
-            try:
+            with contextlib.suppress(Exception):
                 monitoring.free_tool_id(tool)
-            except Exception:
-                pass
 
         try:
             tool = next(
@@ -1243,58 +1309,39 @@ def _run_differential_pair(req: dict[str, Any], status_path: Path) -> dict[str, 
 
         _write_status(status_path, "validate", size, stratum)
 
-        if config.validate_fn is not None:
-            try:
-                ok_a = _call_validate(config.validate_fn, orig_inputs, out_a, final_a)
-            except Exception as exc:
-                raise _WorkerRuntimeError(
-                    solution_label="validate",
-                    size=size,
-                    stratum=stratum,
-                    message=f"Config validate() failed on solution_a: {type(exc).__name__}: {exc}",
-                    traceback_text=traceback.format_exc(),
-                ) from exc
-            if not ok_a:
-                mismatch = {
-                    "size": size,
-                    "stratum": stratum,
-                    "case_index": case_idx,
-                    "seed": case_seed,
-                    "inputs_repr": safe_repr(orig_inputs),
-                    "output_a_repr": safe_repr(out_a if out_a is not None else final_a),
-                    "output_b_repr": safe_repr(out_b if out_b is not None else final_b),
-                    "reason": (
-                        f"solution_a failed validate() at size={size}, "
-                        f"stratum={stratum!r}, case={case_idx}"
-                    ),
-                }
-                raise _WorkerMismatchError(mismatch, mismatch["reason"])
+        out_a_repr = safe_repr(out_a if out_a is not None else final_a)
+        out_b_repr = safe_repr(out_b if out_b is not None else final_b)
 
-            try:
-                ok_b = _call_validate(config.validate_fn, orig_inputs, out_b, final_b)
-            except Exception as exc:
-                raise _WorkerRuntimeError(
-                    solution_label="validate",
-                    size=size,
-                    stratum=stratum,
-                    message=f"Config validate() failed on solution_b: {type(exc).__name__}: {exc}",
-                    traceback_text=traceback.format_exc(),
-                ) from exc
-            if not ok_b:
-                mismatch = {
-                    "size": size,
-                    "stratum": stratum,
-                    "case_index": case_idx,
-                    "seed": case_seed,
-                    "inputs_repr": safe_repr(orig_inputs),
-                    "output_a_repr": safe_repr(out_a if out_a is not None else final_a),
-                    "output_b_repr": safe_repr(out_b if out_b is not None else final_b),
-                    "reason": (
-                        f"solution_b failed validate() at size={size}, "
-                        f"stratum={stratum!r}, case={case_idx}"
-                    ),
-                }
-                raise _WorkerMismatchError(mismatch, mismatch["reason"])
+        if config.validate_fn is not None:
+            for lbl, out_val, final_val in (
+                ("solution_a", out_a, final_a),
+                ("solution_b", out_b, final_b),
+            ):
+                try:
+                    ok = _call_validate(config.validate_fn, orig_inputs, out_val, final_val)
+                except Exception as exc:
+                    raise _WorkerRuntimeError(
+                        solution_label="validate",
+                        size=size,
+                        stratum=stratum,
+                        message=f"Config validate() failed on {lbl}: {type(exc).__name__}: {exc}",
+                        traceback_text=traceback.format_exc(),
+                    ) from exc
+                if not ok:
+                    mismatch = _make_mismatch(
+                        size=size,
+                        stratum=stratum,
+                        case_idx=case_idx,
+                        case_seed=case_seed,
+                        orig_inputs=orig_inputs,
+                        output_a_repr=out_a_repr,
+                        output_b_repr=out_b_repr,
+                        reason=(
+                            f"{lbl} failed validate() at size={size}, "
+                            f"stratum={stratum!r}, case={case_idx}"
+                        ),
+                    )
+                    raise _WorkerMismatchError(mismatch, mismatch["reason"])
 
         if config.compare_outputs_fn is not None:
             try:
@@ -1315,49 +1362,49 @@ def _run_differential_pair(req: dict[str, Any], status_path: Path) -> dict[str, 
                     traceback_text=traceback.format_exc(),
                 ) from exc
             if not same:
-                mismatch = {
-                    "size": size,
-                    "stratum": stratum,
-                    "case_index": case_idx,
-                    "seed": case_seed,
-                    "inputs_repr": safe_repr(orig_inputs),
-                    "output_a_repr": safe_repr(out_a if out_a is not None else final_a),
-                    "output_b_repr": safe_repr(out_b if out_b is not None else final_b),
-                    "reason": (
+                mismatch = _make_mismatch(
+                    size=size,
+                    stratum=stratum,
+                    case_idx=case_idx,
+                    case_seed=case_seed,
+                    orig_inputs=orig_inputs,
+                    output_a_repr=out_a_repr,
+                    output_b_repr=out_b_repr,
+                    reason=(
                         f"compare_outputs() reported mismatch at size={size}, "
                         f"stratum={stratum!r}, case={case_idx}"
                     ),
-                }
+                )
                 raise _WorkerMismatchError(mismatch, mismatch["reason"])
         elif config.validate_fn is None:
             if not values_equal(out_a, out_b):
-                mismatch = {
-                    "size": size,
-                    "stratum": stratum,
-                    "case_index": case_idx,
-                    "seed": case_seed,
-                    "inputs_repr": safe_repr(orig_inputs),
-                    "output_a_repr": safe_repr(out_a),
-                    "output_b_repr": safe_repr(out_b),
-                    "reason": (
+                mismatch = _make_mismatch(
+                    size=size,
+                    stratum=stratum,
+                    case_idx=case_idx,
+                    case_seed=case_seed,
+                    orig_inputs=orig_inputs,
+                    output_a_repr=safe_repr(out_a),
+                    output_b_repr=safe_repr(out_b),
+                    reason=(
                         f"Outputs differ at size={size}, stratum={stratum!r}, case={case_idx}"
                     ),
-                }
+                )
                 raise _WorkerMismatchError(mismatch, mismatch["reason"])
             if out_a is None and out_b is None and not values_equal(final_a, final_b):
-                mismatch = {
-                    "size": size,
-                    "stratum": stratum,
-                    "case_index": case_idx,
-                    "seed": case_seed,
-                    "inputs_repr": safe_repr(orig_inputs),
-                    "output_a_repr": safe_repr(final_a),
-                    "output_b_repr": safe_repr(final_b),
-                    "reason": (
+                mismatch = _make_mismatch(
+                    size=size,
+                    stratum=stratum,
+                    case_idx=case_idx,
+                    case_seed=case_seed,
+                    orig_inputs=orig_inputs,
+                    output_a_repr=safe_repr(final_a),
+                    output_b_repr=safe_repr(final_b),
+                    reason=(
                         f"Mutated in-place inputs differ (both returned None) at "
                         f"size={size}, stratum={stratum!r}, case={case_idx}"
                     ),
-                }
+                )
                 raise _WorkerMismatchError(mismatch, mismatch["reason"])
 
     return {"ok": True, "cases_checked": cases_per_stratum}
@@ -1516,8 +1563,429 @@ def _dispatch(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
             sys.setrecursionlimit(prev_limit)
 
 
+def _truncate_error_text(text: str, limit: int = _MAX_ERROR_TEXT_BYTES) -> str:
+    if len(text) * 4 <= limit:
+        return text
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode("utf-8", errors="ignore") + _TRUNCATION_SUFFIX
+
+
+def _safe_req_size(req: dict[str, Any]) -> int:
+    raw = req.get("size", 0)
+    if isinstance(raw, bool):
+        return int(raw)
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _truncate_mismatch(mismatch: dict[str, Any]) -> dict[str, Any]:
+    out = dict(mismatch)
+    for key in (
+        "reason",
+        "inputs_repr",
+        "output_a_repr",
+        "output_b_repr",
+        "expected_repr",
+        "actual_repr",
+    ):
+        val = out.get(key)
+        if isinstance(val, str):
+            out[key] = _truncate_error_text(val)
+    return out
+
+
+def _execute_request(req: dict[str, Any], status_path: Path) -> dict[str, Any]:
+    """Execute one worker request with stdout capture and error serialization."""
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            size = int(req.get("size", 0))
+            stratum = str(req.get("stratum", ""))
+            _write_status(status_path, "init", size, stratum)
+            return _dispatch(req, status_path)
+    except (ConfigValidationError, SolutionDiscoveryError) as exc:
+        return {
+            "ok": False,
+            "error_type": type(exc).__name__,
+            "message": _truncate_error_text(str(exc)),
+        }
+    except _WorkerMismatchError as exc:
+        return {
+            "ok": False,
+            "error_type": "DifferentialMismatchError",
+            "message": _truncate_error_text(str(exc)),
+            "mismatch": _truncate_mismatch(exc.mismatch),
+        }
+    except _WorkerRuntimeError as exc:
+        return {
+            "ok": False,
+            "error_type": "BenchmarkRuntimeError",
+            "message": _truncate_error_text(str(exc)),
+            "solution_label": exc.solution_label,
+            "size": exc.size,
+            "stratum": exc.stratum,
+            "traceback_text": _truncate_error_text(exc.traceback_text),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error_type": "BenchmarkRuntimeError",
+            "message": _truncate_error_text(
+                f"Unexpected worker error: {type(exc).__name__}: {exc}"
+            ),
+            "solution_label": str(req.get("solution_label", "solution")),
+            "size": _safe_req_size(req),
+            "stratum": str(req.get("stratum", "")),
+            "traceback_text": _truncate_error_text(traceback.format_exc()),
+        }
+
+
+def _stdio_fd_identities() -> tuple[tuple[int, int] | None, ...]:
+    idents: list[tuple[int, int] | None] = []
+    for fd in (0, 1, 2):
+        try:
+            st = os.fstat(fd)
+            idents.append((st.st_dev, st.st_ino))
+        except OSError:
+            idents.append(None)
+    return tuple(idents)
+
+
+def _snapshot_interpreter_state() -> dict[str, Any]:
+    try:
+        base_cwd: str | None = os.getcwd()
+    except OSError:
+        base_cwd = None
+    has_monitoring = sys.version_info >= (3, 12) and hasattr(sys, "monitoring")
+    return {
+        "recursion_limit": sys.getrecursionlimit(),
+        "gc_enabled": gc.isenabled(),
+        "gc_threshold": gc.get_threshold(),
+        "gc_debug": gc.get_debug(),
+        "gc_freeze_count": gc.get_freeze_count(),
+        "cwd": base_cwd,
+        "environ": dict(os.environ),
+        "sys_path": list(sys.path),
+        "meta_path": list(sys.meta_path),
+        "path_hooks": list(sys.path_hooks),
+        "sys_modules_keys": frozenset(sys.modules.keys()),
+        "stdin": sys.stdin,
+        "stdout": sys.stdout,
+        "stderr": sys.stderr,
+        "stdio_idents": _stdio_fd_identities(),
+        "trace": sys.gettrace(),
+        "profile": sys.getprofile(),
+        "signals": {sig: signal.getsignal(sig) for sig in _TRACKED_SIGNALS},
+        "int_digits": (
+            sys.get_int_max_str_digits()
+            if hasattr(sys, "get_int_max_str_digits")
+            else None
+        ),
+        "monitoring": (
+            tuple(sys.monitoring.get_tool(i) for i in range(6))
+            if has_monitoring
+            else None
+        ),
+        "active_threads": threading.active_count(),
+        "atexit_count": (
+            atexit._ncallbacks() if hasattr(atexit, "_ncallbacks") else None
+        ),
+        "random_state": random.getstate(),
+    }
+
+
+def _clean_and_check_dirty(base: dict[str, Any]) -> bool:
+    """Clear worker module caches and return True if interpreter state drifted."""
+    dirty = False
+    clear_loaded_module_cache()
+
+    if tracemalloc.is_tracing():
+        dirty = True
+        tracemalloc.stop()
+        tracemalloc.clear_traces()
+
+    base_keys: frozenset[str] = base["sys_modules_keys"]
+    stdlib_names = sys.stdlib_module_names
+    for mod_name in sys.modules.keys() - base_keys:
+        if mod_name == "leetbench" or mod_name.startswith(("leetbench.", "_leetbench_")):
+            continue
+        root = mod_name.split(".", 1)[0]
+        if root not in stdlib_names:
+            dirty = True
+            break
+
+    if sys.getrecursionlimit() != base["recursion_limit"]:
+        dirty = True
+        with contextlib.suppress(Exception):
+            sys.setrecursionlimit(base["recursion_limit"])
+
+    if gc.isenabled() != base["gc_enabled"]:
+        dirty = True
+        if base["gc_enabled"]:
+            gc.enable()
+        else:
+            gc.disable()
+    if (
+        gc.get_threshold() != base["gc_threshold"]
+        or gc.get_debug() != base["gc_debug"]
+        or gc.get_freeze_count() != base["gc_freeze_count"]
+    ):
+        dirty = True
+
+    if sys.gettrace() is not base["trace"]:
+        dirty = True
+        sys.settrace(base["trace"])
+    if sys.getprofile() is not base["profile"]:
+        dirty = True
+        sys.setprofile(base["profile"])
+
+    try:
+        cur_cwd: str | None = os.getcwd()
+    except OSError:
+        cur_cwd = None
+        dirty = True
+    if cur_cwd != base["cwd"]:
+        dirty = True
+
+    if (
+        os.environ != base["environ"]
+        or sys.path != base["sys_path"]
+        or sys.meta_path != base["meta_path"]
+        or sys.path_hooks != base["path_hooks"]
+    ):
+        dirty = True
+
+    if (
+        sys.stdin is not base["stdin"]
+        or sys.stdout is not base["stdout"]
+        or sys.stderr is not base["stderr"]
+        or _stdio_fd_identities() != base["stdio_idents"]
+    ):
+        dirty = True
+
+    for sig, base_handler in base["signals"].items():
+        if signal.getsignal(sig) != base_handler:
+            dirty = True
+            break
+
+    if hasattr(signal, "ITIMER_REAL"):
+        try:
+            if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+                dirty = True
+                signal.setitimer(signal.ITIMER_REAL, 0.0, 0.0)
+        except OSError:
+            dirty = True
+
+    if base["int_digits"] is not None and sys.get_int_max_str_digits() != base["int_digits"]:
+        dirty = True
+
+    if base["monitoring"] is not None:
+        cur_monitoring = tuple(sys.monitoring.get_tool(i) for i in range(6))
+        if cur_monitoring != base["monitoring"]:
+            dirty = True
+
+    if threading.active_count() != base["active_threads"]:
+        dirty = True
+
+    if base["atexit_count"] is not None and atexit._ncallbacks() != base["atexit_count"]:
+        dirty = True
+
+    if random.getstate() != base["random_state"]:
+        dirty = True
+
+    return dirty
+
+
+def _write_all(stream: io.FileIO, data: bytes) -> None:
+    view = memoryview(data)
+    total = len(view)
+    written = 0
+    while written < total:
+        n = stream.write(view[written:])
+        if not n:
+            raise OSError("Short write returned 0 bytes")
+        written += n
+
+
+def _encode_jsonl_envelope(envelope: dict[str, Any]) -> bytes:
+    try:
+        return (
+            json.dumps(envelope, ensure_ascii=True, allow_nan=False).encode("ascii")
+            + b"\n"
+        )
+    except (ValueError, TypeError) as exc:
+        payload = envelope.get("payload")
+        label = (
+            str(payload.get("solution_label", "solution"))
+            if isinstance(payload, dict)
+            else "solution"
+        )
+        raw_size = payload.get("size", 0) if isinstance(payload, dict) else 0
+        size = (
+            raw_size
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool)
+            else 0
+        )
+        stratum = (
+            str(payload.get("stratum", "")) if isinstance(payload, dict) else ""
+        )
+        fallback = {
+            "ok": True,
+            "payload": {
+                "ok": False,
+                "error_type": "BenchmarkRuntimeError",
+                "message": _truncate_error_text(
+                    f"Non-serializable worker response: {type(exc).__name__}: {exc}"
+                ),
+                "solution_label": label,
+                "size": size,
+                "stratum": stratum,
+                "traceback_text": "",
+            },
+            "dirty": bool(envelope.get("dirty", False)),
+        }
+        return (
+            json.dumps(fallback, ensure_ascii=True, allow_nan=False).encode("ascii")
+            + b"\n"
+        )
+
+
+def _error_envelope(message: str, *, dirty: bool = False) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "payload": {
+            "ok": False,
+            "error_type": "BenchmarkRuntimeError",
+            "message": _truncate_error_text(message),
+            "solution_label": "solution",
+            "size": 0,
+            "stratum": "",
+            "traceback_text": "",
+        },
+        "dirty": dirty,
+    }
+
+
+def _run_server(req_fd: int, resp_fd: int) -> int:
+    req_stream: io.FileIO | None = None
+    resp_stream: io.FileIO | None = None
+    try:
+        os.set_inheritable(req_fd, False)
+        os.set_inheritable(resp_fd, False)
+        req_stream = os.fdopen(req_fd, "rb", buffering=0)
+        resp_stream = os.fdopen(resp_fd, "wb", buffering=0)
+    except OSError as exc:
+        if req_stream is not None:
+            with contextlib.suppress(OSError):
+                req_stream.close()
+        if resp_stream is not None:
+            with contextlib.suppress(OSError):
+                resp_stream.close()
+        sys.stderr.write(f"Failed to open server IPC pipes: {exc}\n")
+        return 2
+
+    base_state = _snapshot_interpreter_state()
+    buf = bytearray()
+
+    def _send(envelope: dict[str, Any]) -> bool:
+        encoded = _encode_jsonl_envelope(envelope)
+        try:
+            _write_all(resp_stream, encoded)
+            resp_stream.flush()
+            return True
+        except OSError:
+            return False
+
+    try:
+        try:
+            _write_all(resp_stream, b'{"ready":true}\n')
+            resp_stream.flush()
+        except OSError:
+            return 0
+
+        while True:
+            while True:
+                nl = buf.find(b"\n")
+                if nl == -1:
+                    break
+                raw_line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                if not raw_line:
+                    if not _send(_error_envelope("Empty worker request line")):
+                        return 0
+                    continue
+                try:
+                    msg = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    if not _send(_error_envelope(f"Invalid worker request JSON: {exc}")):
+                        return 0
+                    continue
+                if not isinstance(msg, dict):
+                    if not _send(_error_envelope("Worker request envelope must be a dict")):
+                        return 0
+                    continue
+                if msg.get("cmd") == "shutdown":
+                    return 0
+                req = msg.get("req")
+                status_path = msg.get("status_path")
+                if (
+                    not isinstance(req, dict)
+                    or not isinstance(status_path, str)
+                    or not status_path
+                ):
+                    if not _send(
+                        _error_envelope(
+                            "Worker request envelope must include dict 'req' and non-empty str 'status_path'"
+                        )
+                    ):
+                        return 0
+                    continue
+
+                payload = _execute_request(req, Path(status_path))
+                dirty = _clean_and_check_dirty(base_state)
+                if not _send({"ok": True, "payload": payload, "dirty": dirty}):
+                    return 0
+                if dirty:
+                    return 0
+
+            try:
+                chunk = req_stream.read(65536)
+            except OSError:
+                return 0
+            if not chunk:
+                return 0
+            buf.extend(chunk)
+    finally:
+        with contextlib.suppress(OSError):
+            req_stream.close()
+        with contextlib.suppress(OSError):
+            resp_stream.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if args and args[0] == "--server":
+        if len(args) != 3:
+            sys.stderr.write(
+                "Usage: python3 -m leetbench._worker --server <req_fd> <resp_fd>\n"
+            )
+            return 2
+        try:
+            req_fd = int(args[1])
+            resp_fd = int(args[2])
+        except ValueError:
+            sys.stderr.write("Invalid file descriptor arguments for --server\n")
+            return 2
+        if req_fd < 0 or resp_fd < 0 or req_fd == resp_fd:
+            sys.stderr.write(
+                "File descriptors for --server must be distinct non-negative integers\n"
+            )
+            return 2
+        return _run_server(req_fd, resp_fd)
+
     if len(args) != 3:
         sys.stderr.write(
             "Usage: python3 -m leetbench._worker <request_json_path> <result_json_path> <status_path>\n"
@@ -1528,60 +1996,17 @@ def main(argv: list[str] | None = None) -> int:
     result_path = Path(args[1])
     status_path = Path(args[2])
 
-    req: dict[str, Any] = {}
     try:
         req = json.loads(request_path.read_text(encoding="utf-8"))
-        size = int(req.get("size", 0))
-        stratum = str(req.get("stratum", ""))
-        _write_status(status_path, "init", size, stratum)
-
-        with contextlib.redirect_stdout(io.StringIO()):
-            payload = _dispatch(req, status_path)
-
-        _write_result(result_path, payload)
-        return 0
-    except ConfigValidationError as exc:
+        if not isinstance(req, dict):
+            raise ConfigValidationError("Worker request JSON must be an object")
+    except (ConfigValidationError, SolutionDiscoveryError) as exc:
         _write_result(
             result_path,
             {
                 "ok": False,
-                "error_type": "ConfigValidationError",
-                "message": str(exc),
-            },
-        )
-        return 0
-    except SolutionDiscoveryError as exc:
-        _write_result(
-            result_path,
-            {
-                "ok": False,
-                "error_type": "SolutionDiscoveryError",
-                "message": str(exc),
-            },
-        )
-        return 0
-    except _WorkerMismatchError as exc:
-        _write_result(
-            result_path,
-            {
-                "ok": False,
-                "error_type": "DifferentialMismatchError",
-                "message": str(exc),
-                "mismatch": exc.mismatch,
-            },
-        )
-        return 0
-    except _WorkerRuntimeError as exc:
-        _write_result(
-            result_path,
-            {
-                "ok": False,
-                "error_type": "BenchmarkRuntimeError",
-                "message": str(exc),
-                "solution_label": exc.solution_label,
-                "size": exc.size,
-                "stratum": exc.stratum,
-                "traceback_text": exc.traceback_text,
+                "error_type": type(exc).__name__,
+                "message": _truncate_error_text(str(exc)),
             },
         )
         return 0
@@ -1591,14 +2016,20 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "ok": False,
                 "error_type": "BenchmarkRuntimeError",
-                "message": f"Unexpected worker error: {type(exc).__name__}: {exc}",
-                "solution_label": str(req.get("solution_label", "solution")),
-                "size": int(req.get("size", 0)),
-                "stratum": str(req.get("stratum", "")),
-                "traceback_text": traceback.format_exc(),
+                "message": _truncate_error_text(
+                    f"Unexpected worker error: {type(exc).__name__}: {exc}"
+                ),
+                "solution_label": "solution",
+                "size": 0,
+                "stratum": "",
+                "traceback_text": _truncate_error_text(traceback.format_exc()),
             },
         )
         return 0
+
+    payload = _execute_request(req, status_path)
+    _write_result(result_path, payload)
+    return 0
 
 
 if __name__ == "__main__":

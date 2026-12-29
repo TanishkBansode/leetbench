@@ -13,11 +13,18 @@ import sys
 import threading
 from collections import Counter, OrderedDict, defaultdict, deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Final, List, Optional, Sequence, Set, Tuple
-
-if TYPE_CHECKING:
-    from leetbench.config_api import BenchmarkConfig
-    from leetbench.problems.spec import ProblemSpec
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Final,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 from leetbench.generators import DEFAULT_STRATA
 from leetbench.models import (
@@ -28,6 +35,10 @@ from leetbench.models import (
     SolutionInfo,
 )
 from leetbench.structures import GraphNode, ListNode, TreeNode
+
+if TYPE_CHECKING:
+    from leetbench.config_api import BenchmarkConfig
+    from leetbench.problems.spec import ProblemSpec
 
 
 DEFAULT_ADAPTIVE_SIZES: Final[tuple[int, ...]] = (
@@ -161,6 +172,20 @@ _MODULE_CACHE: OrderedDict[_LoadModuleCacheKey, Tuple[str, Any]] = OrderedDict()
 def _evict_cached_module(module_name: str, module: Any) -> None:
     if sys.modules.get(module_name) is module:
         sys.modules.pop(module_name, None)
+
+
+def clear_loaded_module_cache() -> None:
+    """Clear cached solution/config modules and evict all _leetbench_* entries."""
+    with _MODULE_CACHE_LOCK:
+        while _MODULE_CACHE:
+            _, (module_name, module) = _MODULE_CACHE.popitem(last=False)
+            _evict_cached_module(module_name, module)
+        for name in [
+            k
+            for k in sys.modules
+            if isinstance(k, str) and k.startswith("_leetbench_")
+        ]:
+            sys.modules.pop(name, None)
 
 
 def _load_module(
@@ -499,6 +524,44 @@ def _validate_strata_override(
     return selected_strata
 
 
+def _optional_int_attr(
+    module: Any,
+    name: str,
+    resolved: Path,
+    *,
+    min_value: int | None = None,
+) -> int | None:
+    raw = getattr(module, name, None)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or (
+        min_value is not None and raw < min_value
+    ):
+        bound = f">= {min_value}" if min_value is not None else "or None"
+        raise ConfigValidationError(
+            f"{name!r} in {resolved} must be an integer {bound}, got {raw!r}"
+        )
+    return raw
+
+
+def _optional_str_attr(
+    module: Any,
+    name: str,
+    resolved: Path,
+    *,
+    non_empty: bool = False,
+) -> str | None:
+    raw = getattr(module, name, None)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or (non_empty and not raw.strip()):
+        desc = "a non-empty string or None" if non_empty else "a string or None"
+        raise ConfigValidationError(
+            f"{name!r} in {resolved} must be {desc}, got {raw!r}"
+        )
+    return raw
+
+
 def load_config(
     path: str | Path,
     *,
@@ -513,53 +576,16 @@ def load_config(
         inject_prelude=False,
     )
 
-    min_n = 1
-    if hasattr(module, "MIN_N") and getattr(module, "MIN_N") is not None:
-        raw_min_n = getattr(module, "MIN_N")
-        if isinstance(raw_min_n, bool) or not isinstance(raw_min_n, int) or raw_min_n < 1:
-            raise ConfigValidationError(
-                f"'MIN_N' in {resolved} must be an integer >= 1, got {raw_min_n!r}"
-            )
-        min_n = raw_min_n
+    min_n = _optional_int_attr(module, "MIN_N", resolved, min_value=1)
+    if min_n is None:
+        min_n = 1
+    official_max_n = _optional_int_attr(module, "OFFICIAL_MAX_N", resolved, min_value=1)
+    problem_id = _optional_int_attr(module, "PROBLEM_ID", resolved)
+    problem_slug = _optional_str_attr(module, "PROBLEM_SLUG", resolved, non_empty=True)
 
-    official_max_n: int | None = None
-    if (
-        hasattr(module, "OFFICIAL_MAX_N")
-        and getattr(module, "OFFICIAL_MAX_N") is not None
-    ):
-        raw_max_n = getattr(module, "OFFICIAL_MAX_N")
-        if isinstance(raw_max_n, bool) or not isinstance(raw_max_n, int) or raw_max_n < 1:
-            raise ConfigValidationError(
-                f"'OFFICIAL_MAX_N' in {resolved} must be an integer >= 1 or None, "
-                f"got {raw_max_n!r}"
-            )
-        official_max_n = raw_max_n
-
-    problem_id: int | None = None
-    if hasattr(module, "PROBLEM_ID") and getattr(module, "PROBLEM_ID") is not None:
-        raw_pid = getattr(module, "PROBLEM_ID")
-        if isinstance(raw_pid, bool) or not isinstance(raw_pid, int):
-            raise ConfigValidationError(
-                f"'PROBLEM_ID' in {resolved} must be an integer or None, got {raw_pid!r}"
-            )
-        problem_id = raw_pid
-
-    problem_slug: str | None = None
-    if hasattr(module, "PROBLEM_SLUG") and getattr(module, "PROBLEM_SLUG") is not None:
-        raw_slug = getattr(module, "PROBLEM_SLUG")
-        if not isinstance(raw_slug, str) or not raw_slug.strip():
-            raise ConfigValidationError(
-                f"'PROBLEM_SLUG' in {resolved} must be a non-empty string or None, "
-                f"got {raw_slug!r}"
-            )
-        problem_slug = raw_slug
-
+    raw_oc = getattr(module, "OFFICIAL_CONSTRAINTS", None)
     official_constraints: dict[str, Any] | None = None
-    if (
-        hasattr(module, "OFFICIAL_CONSTRAINTS")
-        and getattr(module, "OFFICIAL_CONSTRAINTS") is not None
-    ):
-        raw_oc = getattr(module, "OFFICIAL_CONSTRAINTS")
+    if raw_oc is not None:
         if not isinstance(raw_oc, dict):
             raise ConfigValidationError(
                 f"'OFFICIAL_CONSTRAINTS' in {resolved} must be a dict or None, "
@@ -567,10 +593,11 @@ def load_config(
             )
         official_constraints = dict(raw_oc)
 
+    raw_file_sizes = getattr(module, "SIZES", None)
     file_sizes: list[int] | None = None
-    if hasattr(module, "SIZES") and getattr(module, "SIZES") is not None:
+    if raw_file_sizes is not None:
         file_sizes = _validate_sizes_seq(
-            getattr(module, "SIZES"),
+            raw_file_sizes,
             min_n=min_n,
             label=f"'SIZES' in {resolved}",
             require_list_or_tuple=True,
@@ -592,7 +619,7 @@ def load_config(
 
     if not hasattr(module, "generate"):
         raise ConfigValidationError(f"Missing required 'generate' function in {resolved}")
-    generate_fn = getattr(module, "generate")
+    generate_fn = module.generate
     gen_min, gen_max = _inspect_positional_arity(
         generate_fn, name="generate", config_path=resolved
     )
@@ -605,9 +632,9 @@ def load_config(
         )
     generate_arity = 3 if can_3 else 2
 
+    raw_strata = getattr(module, "STRATA", None)
     declared_strata: list[str] | None = None
-    if hasattr(module, "STRATA") and getattr(module, "STRATA") is not None:
-        raw_strata = getattr(module, "STRATA")
+    if raw_strata is not None:
         if not isinstance(raw_strata, (list, tuple)) or len(raw_strata) == 0:
             raise ConfigValidationError(
                 f"'STRATA' in {resolved} must be a non-empty list or tuple of strings"
@@ -641,11 +668,10 @@ def load_config(
     else:
         final_strata = ["default"]
 
-    validate_fn: Callable[..., bool] | None = None
-    if hasattr(module, "validate") and getattr(module, "validate") is not None:
-        raw_validate = getattr(module, "validate")
+    validate_fn: Callable[..., bool] | None = getattr(module, "validate", None)
+    if validate_fn is not None:
         val_min, val_max = _inspect_positional_arity(
-            raw_validate, name="validate", config_path=resolved
+            validate_fn, name="validate", config_path=resolved
         )
         if not (
             _accepts_arity(val_min, val_max, 2)
@@ -655,16 +681,13 @@ def load_config(
                 f"'validate' in {resolved} must accept 2 args (inputs, output) "
                 f"or 3 args (orig_inputs, output, final_inputs)"
             )
-        validate_fn = raw_validate
 
-    compare_outputs_fn: Callable[..., bool] | None = None
-    if (
-        hasattr(module, "compare_outputs")
-        and getattr(module, "compare_outputs") is not None
-    ):
-        raw_compare = getattr(module, "compare_outputs")
+    compare_outputs_fn: Callable[..., bool] | None = getattr(
+        module, "compare_outputs", None
+    )
+    if compare_outputs_fn is not None:
         cmp_min, cmp_max = _inspect_positional_arity(
-            raw_compare, name="compare_outputs", config_path=resolved
+            compare_outputs_fn, name="compare_outputs", config_path=resolved
         )
         if not (
             _accepts_arity(cmp_min, cmp_max, 3)
@@ -675,38 +698,14 @@ def load_config(
                 f"(orig_inputs, out_a, out_b) or 5 args "
                 f"(orig_inputs, out_a, final_a, out_b, final_b)"
             )
-        compare_outputs_fn = raw_compare
 
-    input_type: str | None = None
-    if hasattr(module, "INPUT_TYPE") and getattr(module, "INPUT_TYPE") is not None:
-        raw_input_type = getattr(module, "INPUT_TYPE")
-        if not isinstance(raw_input_type, str):
-            raise ConfigValidationError(
-                f"'INPUT_TYPE' in {resolved} must be a string or None"
-            )
-        input_type = raw_input_type
+    input_type = _optional_str_attr(module, "INPUT_TYPE", resolved)
+    tier = _optional_str_attr(module, "TIER", resolved, non_empty=True)
+    source = _optional_str_attr(module, "SOURCE", resolved, non_empty=True)
 
-    tier: str | None = None
-    if hasattr(module, "TIER") and getattr(module, "TIER") is not None:
-        raw_tier = getattr(module, "TIER")
-        if not isinstance(raw_tier, str) or not raw_tier.strip():
-            raise ConfigValidationError(
-                f"'TIER' in {resolved} must be a non-empty string or None"
-            )
-        tier = raw_tier
-
-    source: str | None = None
-    if hasattr(module, "SOURCE") and getattr(module, "SOURCE") is not None:
-        raw_source = getattr(module, "SOURCE")
-        if not isinstance(raw_source, str) or not raw_source.strip():
-            raise ConfigValidationError(
-                f"'SOURCE' in {resolved} must be a non-empty string or None"
-            )
-        source = raw_source
-
+    raw_ptypes = getattr(module, "PARAM_TYPES", None)
     param_types: tuple[str, ...] = ()
-    if hasattr(module, "PARAM_TYPES") and getattr(module, "PARAM_TYPES") is not None:
-        raw_ptypes = getattr(module, "PARAM_TYPES")
+    if raw_ptypes is not None:
         if not isinstance(raw_ptypes, (list, tuple)) or any(
             not isinstance(pt, str) for pt in raw_ptypes
         ):
@@ -715,18 +714,11 @@ def load_config(
             )
         param_types = tuple(raw_ptypes)
 
-    return_type: str | None = None
-    if hasattr(module, "RETURN_TYPE") and getattr(module, "RETURN_TYPE") is not None:
-        raw_rtype = getattr(module, "RETURN_TYPE")
-        if not isinstance(raw_rtype, str):
-            raise ConfigValidationError(
-                f"'RETURN_TYPE' in {resolved} must be a string or None"
-            )
-        return_type = raw_rtype
+    return_type = _optional_str_attr(module, "RETURN_TYPE", resolved)
 
+    raw_unordered = getattr(module, "UNORDERED", None)
     unordered_flag = False
-    if hasattr(module, "UNORDERED") and getattr(module, "UNORDERED") is not None:
-        raw_unordered = getattr(module, "UNORDERED")
+    if raw_unordered is not None:
         if not isinstance(raw_unordered, bool):
             raise ConfigValidationError(
                 f"'UNORDERED' in {resolved} must be a bool or None"

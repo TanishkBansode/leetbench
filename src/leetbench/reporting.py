@@ -48,9 +48,7 @@ def resolve_color(*, no_color: bool = False, stream: Any = None) -> bool:
         return False
     if os.environ.get("TERM") == "dumb":
         return False
-    if not (stream and hasattr(stream, "isatty") and stream.isatty()):
-        return False
-    return True
+    return bool(stream and hasattr(stream, "isatty") and stream.isatty())
 
 
 def _style(text: str, code: str, *, use_color: bool) -> str:
@@ -184,7 +182,7 @@ def _render_table(
     )
     sep_line = indent + "  ".join("-" * widths[idx] for idx in range(num_cols))
     out = [header_line, sep_line]
-    for p_row, s_row in zip(plain_rows, style_rows):
+    for p_row, s_row in zip(plain_rows, style_rows, strict=True):
         cells = []
         for idx in range(num_cols):
             aligned = _align(p_row[idx], idx)
@@ -243,8 +241,8 @@ def _format_scaling_section(
         if sr.sizes_used and sr.medians_ns:
             is_opcode = sr.disclaimer == _DEFAULT_OPCODE_NOTE
             pairs = ", ".join(
-                f"N={sz}: {int(round(med)):,} opcodes" if is_opcode else f"N={sz}: {_format_ns(med)}"
-                for sz, med in zip(sr.sizes_used, sr.medians_ns)
+                f"N={sz}: {round(med):,} opcodes" if is_opcode else f"N={sz}: {_format_ns(med)}"
+                for sz, med in zip(sr.sizes_used, sr.medians_ns, strict=True)
             )
             points_label = "Underlying size/opcode points" if is_opcode else "Underlying size/median points"
             lines.append(f"    {points_label}: {pairs}")
@@ -309,6 +307,28 @@ def _format_profile_block(
         )
 
 
+def _append_config_overview(lines: list[str], cfg: Any) -> None:
+    if cfg.problem_id is not None and cfg.problem_slug is not None:
+        lines.append(f"  Problem: #{cfg.problem_id} {cfg.problem_slug}")
+    elif cfg.problem_slug is not None:
+        lines.append(f"  Problem: {cfg.problem_slug}")
+    elif cfg.problem_id is not None:
+        lines.append(f"  Problem: #{cfg.problem_id}")
+    lines.append(f"  Config file: {cfg.file_path}")
+    if cfg.tier is not None:
+        src_part = f" (source: {cfg.source})" if cfg.source else ""
+        lines.append(f"  Tier: {cfg.tier}{src_part}")
+    if cfg.input_type:
+        lines.append(f"  Input type: {cfg.input_type}")
+    sizes_note = "" if cfg.sizes_explicit else " (auto (adaptive ladder))"
+    lines.append(f"  Sizes: {cfg.sizes}{sizes_note}")
+    lines.append(f"  Strata: {cfg.strata}")
+    lines.append(
+        f"  Sampling: samples={cfg.samples}, warmup={cfg.warmup}, "
+        f"seed={cfg.seed}, timeout={cfg.timeout_s:.3g}s"
+    )
+
+
 def format_run_report(result: RunResult, *, color: bool | None = None) -> str:
     """Format a single-solution RunResult into a 5-section human-readable report."""
     use_color = resolve_color(stream=sys.stdout) if color is None else bool(color)
@@ -318,27 +338,7 @@ def format_run_report(result: RunResult, *, color: bool | None = None) -> str:
     lines.append(_style("1. Overview", "1;36", use_color=use_color))
     lines.append(f"  Solution: {_format_signature(result.solution)}")
     lines.append(f"  Solution file: {result.solution.file_path}")
-    if result.config.problem_id is not None and result.config.problem_slug is not None:
-        lines.append(
-            f"  Problem: #{result.config.problem_id} {result.config.problem_slug}"
-        )
-    elif result.config.problem_slug is not None:
-        lines.append(f"  Problem: {result.config.problem_slug}")
-    elif result.config.problem_id is not None:
-        lines.append(f"  Problem: #{result.config.problem_id}")
-    lines.append(f"  Config file: {result.config.file_path}")
-    if result.config.tier is not None:
-        src_part = f" (source: {result.config.source})" if result.config.source else ""
-        lines.append(f"  Tier: {result.config.tier}{src_part}")
-    if result.config.input_type:
-        lines.append(f"  Input type: {result.config.input_type}")
-    sizes_note = "" if result.config.sizes_explicit else " (auto (adaptive ladder))"
-    lines.append(f"  Sizes: {result.config.sizes}{sizes_note}")
-    lines.append(f"  Strata: {result.config.strata}")
-    lines.append(
-        f"  Sampling: samples={result.config.samples}, warmup={result.config.warmup}, "
-        f"seed={result.config.seed}, timeout={result.config.timeout_s:.3g}s"
-    )
+    _append_config_overview(lines, result.config)
     if result.validation_passed is None:
         if result.config.tier == "dataset":
             skip_reason = " (in-place '-> None' or no static cases; see Conclusions)"
@@ -503,27 +503,7 @@ def format_compare_report(result: CompareResult, *, color: bool | None = None) -
     lines.append(f"    File: {result.solution_a.file_path}")
     lines.append(f"  Solution B: {_format_signature(result.solution_b)}")
     lines.append(f"    File: {result.solution_b.file_path}")
-    if result.config.problem_id is not None and result.config.problem_slug is not None:
-        lines.append(
-            f"  Problem: #{result.config.problem_id} {result.config.problem_slug}"
-        )
-    elif result.config.problem_slug is not None:
-        lines.append(f"  Problem: {result.config.problem_slug}")
-    elif result.config.problem_id is not None:
-        lines.append(f"  Problem: #{result.config.problem_id}")
-    lines.append(f"  Config file: {result.config.file_path}")
-    if result.config.tier is not None:
-        src_part = f" (source: {result.config.source})" if result.config.source else ""
-        lines.append(f"  Tier: {result.config.tier}{src_part}")
-    if result.config.input_type:
-        lines.append(f"  Input type: {result.config.input_type}")
-    sizes_note = "" if result.config.sizes_explicit else " (auto (adaptive ladder))"
-    lines.append(f"  Sizes: {result.config.sizes}{sizes_note}")
-    lines.append(f"  Strata: {result.config.strata}")
-    lines.append(
-        f"  Sampling: samples={result.config.samples}, warmup={result.config.warmup}, "
-        f"seed={result.config.seed}, timeout={result.config.timeout_s:.3g}s"
-    )
+    _append_config_overview(lines, result.config)
     diff = result.differential
     diff_status = _style(
         "PASSED" if diff.passed else "FAILED",
@@ -1051,16 +1031,9 @@ def format_compare_compact(
     lines.append(f"  {'NOISE FLOOR':<{label_w}}{floor_str}")
 
     # C. Performance by input type
-    ordered_strata: list[str] = []
-    seen_strata: set[str] = set()
-    for st in result.config.strata:
-        if st not in seen_strata:
-            ordered_strata.append(st)
-            seen_strata.add(st)
-    for entry in result.comparisons:
-        if entry.stratum not in seen_strata:
-            ordered_strata.append(entry.stratum)
-            seen_strata.add(entry.stratum)
+    ordered_strata = list(
+        dict.fromkeys([*result.config.strata, *(entry.stratum for entry in result.comparisons)])
+    )
 
     grouped: dict[str, list[ComparisonEntry]] = {st: [] for st in ordered_strata}
     for entry in result.comparisons:

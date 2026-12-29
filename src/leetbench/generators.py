@@ -238,7 +238,7 @@ def gen_bst(
         build_stack: list[tuple[int, int, TreeNode, bool]] = []
         if mid + 1 <= n - 1:
             build_stack.append((mid + 1, n - 1, root, False))
-        if 0 <= mid - 1:
+        if mid > 0:
             build_stack.append((0, mid - 1, root, True))
         while build_stack:
             lo, hi, parent, is_left = build_stack.pop()
@@ -250,7 +250,7 @@ def gen_bst(
                 parent.right = node
             if m + 1 <= hi:
                 build_stack.append((m + 1, hi, node, False))
-            if lo <= m - 1:
+            if lo < m:
                 build_stack.append((lo, m - 1, node, True))
         return root
 
@@ -319,7 +319,7 @@ def gen_graph(
 
     if stratum == "adversarial":
         split = n // 2
-        left_nodes = range(0, split)
+        left_nodes = range(split)
         right_nodes = list(range(split, n))
         max_deg = len(right_nodes) if n <= 300 else min(len(right_nodes), 100)
         for u in left_nodes:
@@ -371,7 +371,7 @@ def gen_matrix(
     if stratum == "degenerate":
         return [gen_list(n, rng, "random", low=low, high=high)]
 
-    rows = max(1, int(math.isqrt(n)))
+    rows = max(1, math.isqrt(n))
     cols = max(1, n // rows)
     flat = gen_list(rows * cols, rng, stratum, low=low, high=high)
     return [flat[r * cols : (r + 1) * cols] for r in range(rows)]
@@ -418,11 +418,10 @@ def gen_unique_sorted_list(
         for idx in range(n):
             remaining = n - 1 - idx
             max_allowed = high - remaining
-            step = 1 if idx == 0 else rng.randint(1, min(max_step, max(1, max_allowed - cur)))
             if idx == 0:
                 cur = low + rng.randint(0, max(0, max_allowed - low) // 2)
             else:
-                cur += step
+                cur += rng.randint(1, min(max_step, max(1, max_allowed - cur)))
             out.append(cur)
         return out
 
@@ -453,9 +452,7 @@ def gen_rotated_sorted_list(
     if n == 1:
         return base
 
-    if stratum == "degenerate":
-        k = 0
-    elif stratum == "sorted":
+    if stratum in ("degenerate", "sorted"):
         k = 0
     elif stratum == "reverse_sorted":
         k = n - 1
@@ -798,9 +795,7 @@ def gen_char_grid(
 
 def _make_strata_gen(fn: Callable[..., Any], **fixed_kwargs: Any) -> Callable[..., Any]:
     def _runner(n: int, rng: random.Random, **kwargs: Any) -> Any:
-        merged = dict(fixed_kwargs)
-        merged.update(kwargs)
-        return fn(n, rng, **merged)
+        return fn(n, rng, **{**fixed_kwargs, **kwargs})
 
     return _runner
 

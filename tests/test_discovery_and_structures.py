@@ -690,6 +690,7 @@ def test_audit_regressions_structures_validators_and_unordered_return_type(
 ) -> None:
     from collections import Counter, OrderedDict, defaultdict
     from enum import Enum, IntEnum
+
     from leetbench.discovery import _apply_unordered_to_loaded, load_config
     from leetbench.validators import (
         compare_unordered_elements,
@@ -731,7 +732,7 @@ def test_audit_regressions_structures_validators_and_unordered_return_type(
         OK = 200
 
     class CustomNew:
-        def __new__(cls, x: int) -> "CustomNew":
+        def __new__(cls, x: int) -> CustomNew:
             inst = super().__new__(cls)
             inst.x = x
             return inst
@@ -743,7 +744,7 @@ def test_audit_regressions_structures_validators_and_unordered_return_type(
             return (self.x,)
 
     class CustomNewNoGetNewArgs:
-        def __new__(cls, x: int) -> "CustomNewNoGetNewArgs":
+        def __new__(cls, x: int) -> CustomNewNoGetNewArgs:
             inst = super().__new__(cls)
             inst.x = x
             return inst

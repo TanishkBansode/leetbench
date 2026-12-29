@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import random
+import selectors
 import signal
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Final, Sequence
 
@@ -88,15 +91,14 @@ def _validate_run_params(
         or float(timeout) <= 0.0
     ):
         raise ValueError(f"timeout must be a finite number > 0, got {timeout!r}")
-    if recursion_limit is not None:
-        if (
-            isinstance(recursion_limit, bool)
-            or not isinstance(recursion_limit, int)
-            or recursion_limit < 50
-        ):
-            raise ValueError(
-                f"recursion_limit must be an integer >= 50, got {recursion_limit!r}"
-            )
+    if recursion_limit is not None and (
+        isinstance(recursion_limit, bool)
+        or not isinstance(recursion_limit, int)
+        or recursion_limit < 50
+    ):
+        raise ValueError(
+            f"recursion_limit must be an integer >= 50, got {recursion_limit!r}"
+        )
 
 
 def _resolve_runner_config(
@@ -112,28 +114,61 @@ def _resolve_runner_config(
     from leetbench.config_api import BenchmarkConfig
     from leetbench.problems.spec import ProblemSpec
 
-    if isinstance(config_input, ProblemSpec):
-        eff_unordered = bool(config_input.unordered or unordered)
-        ref_dict: dict[str, Any] = {
-            "kind": "preset",
-            "problem": config_input.slug,
-        }
-        if eff_unordered:
-            ref_dict["unordered"] = True
-        if offline:
-            ref_dict["offline"] = True
-        config = load_config_ref(
+    def _resolve_via_ref(
+        ref_dict: dict[str, Any],
+        *,
+        eff_sizes: Sequence[int] | None = sizes,
+        eff_strata: Sequence[str] | None = strata,
+        eff_unordered: bool | None = None,
+        eff_offline: bool | None = None,
+    ) -> tuple[LoadedConfig, str, dict[str, Any] | None, str, dict[str, Any] | None]:
+        loaded = load_config_ref(
             ref_dict,
-            sizes=sizes,
-            strata=strata,
+            sizes=eff_sizes,
+            strata=eff_strata,
             include_cases=False,
+            unordered=eff_unordered,
+            offline=eff_offline,
         )
         return (
-            config,
-            config.file_path,
-            config.config_ref,
-            config.file_path,
-            config.config_ref,
+            loaded,
+            loaded.file_path,
+            loaded.config_ref,
+            loaded.file_path,
+            loaded.config_ref,
+        )
+
+    def _resolve_file_path(
+        file_path: str | Path,
+    ) -> tuple[LoadedConfig, str, dict[str, Any] | None, str, dict[str, Any] | None]:
+        loaded = load_config(file_path, sizes=sizes, strata=strata)
+        if unordered:
+            loaded = _apply_unordered_to_loaded(loaded, True)
+            if loaded.config_ref is not None:
+                loaded.config_ref = {**loaded.config_ref, "unordered": True}
+        return (
+            loaded,
+            loaded.file_path,
+            loaded.config_ref,
+            loaded.file_path,
+            loaded.config_ref,
+        )
+
+    def _preset_ref(slug: str, *, use_unordered: bool, use_offline: bool) -> dict[str, Any]:
+        ref_dict: dict[str, Any] = {"kind": "preset", "problem": slug}
+        if use_unordered:
+            ref_dict["unordered"] = True
+        if use_offline:
+            ref_dict["offline"] = True
+        return ref_dict
+
+    if isinstance(config_input, ProblemSpec):
+        return _resolve_via_ref(
+            _preset_ref(
+                config_input.slug,
+                use_unordered=bool(config_input.unordered or unordered),
+                use_offline=offline,
+            )
         )
 
     if isinstance(config_input, BenchmarkConfig):
@@ -164,29 +199,15 @@ def _resolve_runner_config(
             and config_input.problem_slug is not None
         ):
             eff_sizes = sizes if sizes is not None else config_input.sizes
-            eff_strata = (
-                strata if strata is not None else (cfg_strata if cfg_strata else None)
-            )
-            ref_dict = {
-                "kind": "preset",
-                "problem": config_input.problem_slug,
-            }
-            if eff_unordered:
-                ref_dict["unordered"] = True
-            if eff_offline:
-                ref_dict["offline"] = True
-            config = load_config_ref(
-                ref_dict,
-                sizes=eff_sizes,
-                strata=eff_strata,
-                include_cases=False,
-            )
-            return (
-                config,
-                config.file_path,
-                config.config_ref,
-                config.file_path,
-                config.config_ref,
+            eff_strata = strata if strata is not None else (cfg_strata or None)
+            return _resolve_via_ref(
+                _preset_ref(
+                    config_input.problem_slug,
+                    use_unordered=eff_unordered,
+                    use_offline=eff_offline,
+                ),
+                eff_sizes=eff_sizes,
+                eff_strata=eff_strata,
             )
 
         cfg_to_write = (
@@ -210,132 +231,52 @@ def _resolve_runner_config(
         )
 
     if isinstance(config_input, dict):
-        config = load_config_ref(
+        return _resolve_via_ref(
             config_input,
-            sizes=sizes,
-            strata=strata,
-            include_cases=False,
-            unordered=True if unordered else None,
-            offline=True if offline else None,
-        )
-        return (
-            config,
-            config.file_path,
-            config.config_ref,
-            config.file_path,
-            config.config_ref,
+            eff_unordered=True if unordered else None,
+            eff_offline=True if offline else None,
         )
 
     if isinstance(config_input, str):
         if config_input.startswith("preset:"):
-            ref = config_input[len("preset:") :]
-            ref_dict = {"kind": "preset", "problem": ref}
-            if unordered:
-                ref_dict["unordered"] = True
-            if offline:
-                ref_dict["offline"] = True
-            config = load_config_ref(
-                ref_dict,
-                sizes=sizes,
-                strata=strata,
-                include_cases=False,
-            )
-            return (
-                config,
-                config.file_path,
-                config.config_ref,
-                config.file_path,
-                config.config_ref,
+            return _resolve_via_ref(
+                _preset_ref(
+                    config_input[len("preset:") :],
+                    use_unordered=unordered,
+                    use_offline=offline,
+                )
             )
         if config_input.startswith("template:"):
-            tpl_name = config_input[len("template:") :]
-            ref_dict = {
-                "kind": "template",
-                "template": tpl_name,
-                "unordered": bool(unordered),
-            }
-            config = load_config_ref(
-                ref_dict,
-                sizes=sizes,
-                strata=strata,
-                include_cases=False,
-            )
-            return (
-                config,
-                config.file_path,
-                config.config_ref,
-                config.file_path,
-                config.config_ref,
+            return _resolve_via_ref(
+                {
+                    "kind": "template",
+                    "template": config_input[len("template:") :],
+                    "unordered": bool(unordered),
+                }
             )
         if config_input.startswith("module:") and ":" in config_input[len("module:") :]:
             target = config_input[len("module:") :]
-            ref_dict = {"kind": "module", "target": target}
+            mod_ref: dict[str, Any] = {"kind": "module", "target": target}
             if unordered:
-                ref_dict["unordered"] = True
+                mod_ref["unordered"] = True
             if offline:
-                ref_dict["offline"] = True
-            config = load_config_ref(
-                ref_dict,
-                sizes=sizes,
-                strata=strata,
-                include_cases=False,
-            )
-            return (
-                config,
-                config.file_path,
-                config.config_ref,
-                config.file_path,
-                config.config_ref,
-            )
+                mod_ref["offline"] = True
+            return _resolve_via_ref(mod_ref)
         if (
             ":" in config_input
             and not Path(config_input).expanduser().exists()
             and not config_input.endswith(".py")
         ):
-            ref_dict = {"kind": "module", "target": config_input}
+            mod_ref = {"kind": "module", "target": config_input}
             if unordered:
-                ref_dict["unordered"] = True
+                mod_ref["unordered"] = True
             if offline:
-                ref_dict["offline"] = True
-            config = load_config_ref(
-                ref_dict,
-                sizes=sizes,
-                strata=strata,
-                include_cases=False,
-            )
-            return (
-                config,
-                config.file_path,
-                config.config_ref,
-                config.file_path,
-                config.config_ref,
-            )
-        config = load_config(config_input, sizes=sizes, strata=strata)
-        if unordered:
-            config = _apply_unordered_to_loaded(config, True)
-            if config.config_ref is not None:
-                config.config_ref = {**config.config_ref, "unordered": True}
-        return (
-            config,
-            config.file_path,
-            config.config_ref,
-            config.file_path,
-            config.config_ref,
-        )
+                mod_ref["offline"] = True
+            return _resolve_via_ref(mod_ref)
+        return _resolve_file_path(config_input)
 
     if isinstance(config_input, Path):
-        config = load_config(config_input, sizes=sizes, strata=strata)
-        if unordered:
-            config = _apply_unordered_to_loaded(config, True)
-            if config.config_ref is not None:
-                config.config_ref = {**config.config_ref, "unordered": True}
-        return (
-            config,
-            config.file_path,
-            config.config_ref,
-            config.file_path,
-            config.config_ref,
-        )
+        return _resolve_file_path(config_input)
 
     raise ConfigValidationError(
         f"Unsupported config_path type: {type(config_input).__name__}"
@@ -380,8 +321,8 @@ def _linear_percentile(sorted_vals: list[float], q: float) -> float:
     if n == 1:
         return sorted_vals[0]
     pos = q * (n - 1)
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
     frac = pos - lo
     return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
@@ -466,20 +407,43 @@ def _read_status(status_path: Path) -> dict[str, Any]:
     return {}
 
 
-def _invoke_worker(
-    req: dict[str, Any],
-    *,
-    work_dir: Path,
-    seq_id: int,
-    timeout: float,
-    default_label: str,
-) -> dict[str, Any]:
-    req_path = work_dir / f"req_{seq_id}.json"
-    res_path = work_dir / f"res_{seq_id}.json"
-    status_path = work_dir / f"status_{seq_id}.json"
+_STDERR_SLICE_LIMIT_BYTES: Final[int] = 32_768
+_STDERR_HEAD_BYTES: Final[int] = 8_192
+_MAX_RESP_LINE_BYTES: Final[int] = 4 * 1024 * 1024
+_SHUTDOWN_WRITE_TIMEOUT_S: Final[float] = 0.05
+_SHUTDOWN_WAIT_TIMEOUT_S: Final[float] = 0.5
+_HAS_WAITID_NOWAIT: Final[bool] = (
+    hasattr(os, "waitid")
+    and hasattr(os, "P_PID")
+    and hasattr(os, "WEXITED")
+    and hasattr(os, "WNOWAIT")
+    and hasattr(os, "WNOHANG")
+)
 
-    req_path.write_text(json.dumps(req), encoding="utf-8")
 
+def _wait_exit_no_reap(pid: int, timeout_s: float) -> bool:
+    """Wait until pid exits without reaping it (keeps PID un-reusable)."""
+    if not _HAS_WAITID_NOWAIT:
+        return False
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            info = os.waitid(
+                os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG
+            )
+        except ChildProcessError:
+            return True
+        except OSError:
+            return False
+        if info is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(0.005, remaining))
+
+
+def _build_worker_env() -> dict[str, str]:
     env = os.environ.copy()
     existing_pp = env.get("PYTHONPATH", "")
     pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
@@ -487,71 +451,43 @@ def _invoke_worker(
         env["PYTHONPATH"] = (
             f"{_SRC_ROOT}{os.pathsep}{existing_pp}" if existing_pp else _SRC_ROOT
         )
+    return env
 
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "leetbench._worker",
-            str(req_path),
-            str(res_path),
-            str(status_path),
-        ],
-        start_new_session=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
 
+def _read_stderr_slice(
+    stderr_file: Any,
+    start_offset: int,
+    *,
+    limit: int = _STDERR_SLICE_LIMIT_BYTES,
+) -> str:
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.communicate(timeout=2.0)
-        except Exception:
-            proc.wait()
-
-        status = _read_status(status_path)
-        stage = str(status.get("stage", "")).strip()
-        if not stage or stage == "init":
-            attributed_label = default_label
-        else:
-            attributed_label = stage
-        attributed_size = int(status.get("size", req.get("size", 0)))
-        attributed_stratum = str(status.get("stratum", req.get("stratum", "")))
-        raise BenchmarkTimeoutError(
-            solution_label=attributed_label,
-            size=attributed_size,
-            stratum=attributed_stratum,
-            timeout_s=timeout,
-        ) from exc
-
-    if not res_path.exists():
-        detail = (stderr or stdout or "").strip()
-        if not detail:
-            detail = f"Worker exited with return code {proc.returncode} without producing output."
-        raise BenchmarkRuntimeError(
-            solution_label=default_label,
-            size=int(req.get("size", 0)),
-            stratum=str(req.get("stratum", "")),
-            traceback_text=detail,
+        fd = stderr_file.fileno()
+        cur_size = os.fstat(fd).st_size
+        if cur_size <= start_offset:
+            return ""
+        total = cur_size - start_offset
+        if total <= limit:
+            raw = os.pread(fd, total, start_offset)
+            return raw.decode("utf-8", errors="replace").strip()
+        head_len = min(_STDERR_HEAD_BYTES, limit // 2)
+        tail_len = max(0, limit - head_len)
+        head = os.pread(fd, head_len, start_offset).decode("utf-8", errors="replace")
+        tail = (
+            os.pread(fd, tail_len, cur_size - tail_len).decode("utf-8", errors="replace")
+            if tail_len > 0
+            else ""
         )
+        return f"{head}\n... [truncated stderr] ...\n{tail}".strip()
+    except Exception:
+        return ""
 
-    try:
-        data = json.loads(res_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise BenchmarkRuntimeError(
-            solution_label=default_label,
-            size=int(req.get("size", 0)),
-            stratum=str(req.get("stratum", "")),
-            traceback_text=f"Corrupt worker result JSON: {exc}",
-        ) from exc
 
+def _unwrap_worker_result(
+    data: dict[str, Any],
+    *,
+    req: dict[str, Any],
+    default_label: str,
+) -> dict[str, Any]:
     if not data.get("ok", False):
         err_type = data.get("error_type", "BenchmarkRuntimeError")
         msg = str(data.get("message", "Unknown worker error"))
@@ -584,8 +520,717 @@ def _invoke_worker(
             stratum=str(data.get("stratum", req.get("stratum", ""))),
             traceback_text=str(data.get("traceback_text", "")),
         )
-
     return data
+
+
+def _build_timeout_error(
+    status_path: Path,
+    req: dict[str, Any],
+    *,
+    timeout: float,
+    default_label: str,
+) -> BenchmarkTimeoutError:
+    status = _read_status(status_path)
+    stage = str(status.get("stage", "")).strip()
+    attributed_label = default_label if not stage or stage == "init" else stage
+    attributed_size = int(status.get("size", req.get("size", 0)))
+    attributed_stratum = str(status.get("stratum", req.get("stratum", "")))
+    return BenchmarkTimeoutError(
+        solution_label=attributed_label,
+        size=attributed_size,
+        stratum=attributed_stratum,
+        timeout_s=timeout,
+    )
+
+
+class _SessionTimeout(Exception):
+    pass
+
+
+class _WorkerSession:
+    """Reusable persistent worker subprocess communicating over dedicated pipes."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._req_w_fd: int | None = None
+        self._resp_r_fd: int | None = None
+        self._stderr_file: Any = None
+        self._resp_buf = bytearray()
+        self.last_spawn_s: float = 0.0
+
+    def __enter__(self) -> _WorkerSession:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self._shutdown_proc()
+
+    def _close_exited(self) -> None:
+        req_w_fd = self._req_w_fd
+        resp_r_fd = self._resp_r_fd
+        stderr_file = self._stderr_file
+        self._proc = None
+        self._req_w_fd = None
+        self._resp_r_fd = None
+        self._stderr_file = None
+        self._resp_buf.clear()
+        for fd in (req_w_fd, resp_r_fd):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        if stderr_file is not None:
+            with contextlib.suppress(Exception):
+                stderr_file.close()
+
+    def _ensure_proc(
+        self,
+        *,
+        deadline: float,
+        req: dict[str, Any],
+        status_path: Path,
+        timeout: float,
+        default_label: str,
+    ) -> None:
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self.last_spawn_s = 0.0
+                return
+            self._close_exited()
+        elif self._stderr_file is not None or self._req_w_fd is not None or self._resp_r_fd is not None:
+            self._close_exited()
+        self._spawn(
+            deadline=deadline,
+            req=req,
+            status_path=status_path,
+            timeout=timeout,
+            default_label=default_label,
+        )
+
+    def _wait_ready(
+        self,
+        *,
+        deadline: float,
+        req: dict[str, Any],
+        status_path: Path,
+        timeout: float,
+        default_label: str,
+    ) -> None:
+        assert self._resp_r_fd is not None
+        resp_r_fd = self._resp_r_fd
+        ready_line: bytes | None = None
+        eof = False
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(resp_r_fd, selectors.EVENT_READ, "read")
+            while ready_line is None and not eof:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise _SessionTimeout()
+                events = sel.select(timeout=remaining)
+                if not events:
+                    raise _SessionTimeout()
+                try:
+                    chunk = os.read(resp_r_fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    eof = True
+                    break
+                if not chunk:
+                    eof = True
+                    break
+                self._resp_buf.extend(chunk)
+                nl = self._resp_buf.find(b"\n")
+                if (nl != -1 and nl > _MAX_RESP_LINE_BYTES) or (
+                    nl == -1 and len(self._resp_buf) > _MAX_RESP_LINE_BYTES
+                ):
+                    self._kill_and_reap()
+                    raise BenchmarkRuntimeError(
+                        solution_label=default_label,
+                        size=int(req.get("size", 0)),
+                        stratum=str(req.get("stratum", "")),
+                        traceback_text=(
+                            f"Worker ready line exceeded {_MAX_RESP_LINE_BYTES} bytes."
+                        ),
+                    )
+                if nl != -1:
+                    ready_line = bytes(self._resp_buf[:nl])
+                    del self._resp_buf[: nl + 1]
+        except _SessionTimeout as exc:
+            self._kill_and_reap()
+            raise _build_timeout_error(
+                status_path,
+                req,
+                timeout=timeout,
+                default_label=default_label,
+            ) from exc
+        finally:
+            sel.close()
+
+        if ready_line is None:
+            detail, returncode = self._kill_and_reap(
+                read_stderr_from=0, wait_first=True
+            )
+            if not detail:
+                detail = (
+                    f"Worker exited with return code {returncode} during startup."
+                )
+            raise BenchmarkRuntimeError(
+                solution_label=default_label,
+                size=int(req.get("size", 0)),
+                stratum=str(req.get("stratum", "")),
+                traceback_text=detail,
+            )
+
+        try:
+            ready_msg = json.loads(ready_line.decode("utf-8"))
+        except Exception as exc:
+            self._kill_and_reap(read_stderr_from=0, wait_first=True)
+            raise BenchmarkRuntimeError(
+                solution_label=default_label,
+                size=int(req.get("size", 0)),
+                stratum=str(req.get("stratum", "")),
+                traceback_text=f"Corrupt worker ready handshake: {exc}",
+            ) from exc
+
+        if (
+            not isinstance(ready_msg, dict)
+            or ready_msg.get("ready") is not True
+            or self._resp_buf
+        ):
+            self._kill_and_reap(read_stderr_from=0, wait_first=True)
+            raise BenchmarkRuntimeError(
+                solution_label=default_label,
+                size=int(req.get("size", 0)),
+                stratum=str(req.get("stratum", "")),
+                traceback_text=f"Invalid worker ready handshake: {ready_msg!r}",
+            )
+
+    def _spawn(
+        self,
+        *,
+        deadline: float,
+        req: dict[str, Any],
+        status_path: Path,
+        timeout: float,
+        default_label: str,
+    ) -> None:
+        t0 = time.monotonic()
+        req_r_fd: int | None = None
+        req_w_fd: int | None = None
+        resp_r_fd: int | None = None
+        resp_w_fd: int | None = None
+        stderr_file: Any = None
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            req_r_fd, req_w_fd = os.pipe()
+            resp_r_fd, resp_w_fd = os.pipe()
+            stderr_file = tempfile.TemporaryFile()
+            env = _build_worker_env()
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "leetbench._worker",
+                    "--server",
+                    str(req_r_fd),
+                    str(resp_w_fd),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+                start_new_session=True,
+                pass_fds=(req_r_fd, resp_w_fd),
+                env=env,
+            )
+            os.close(req_r_fd)
+            req_r_fd = None
+            os.close(resp_w_fd)
+            resp_w_fd = None
+            os.set_blocking(req_w_fd, False)
+            os.set_blocking(resp_r_fd, False)
+        except BaseException:
+            for fd in (req_r_fd, req_w_fd, resp_r_fd, resp_w_fd):
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            if proc is not None:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2.0)
+            if stderr_file is not None:
+                with contextlib.suppress(Exception):
+                    stderr_file.close()
+            raise
+
+        self._proc = proc
+        self._req_w_fd = req_w_fd
+        self._resp_r_fd = resp_r_fd
+        self._stderr_file = stderr_file
+        self._resp_buf.clear()
+
+        try:
+            self._wait_ready(
+                deadline=deadline,
+                req=req,
+                status_path=status_path,
+                timeout=timeout,
+                default_label=default_label,
+            )
+        except BaseException:
+            if self._proc is not None:
+                self._kill_and_reap()
+            raise
+
+        self.last_spawn_s = time.monotonic() - t0
+
+    def _kill_and_reap(
+        self,
+        *,
+        read_stderr_from: int | None = None,
+        wait_first: bool = False,
+    ) -> tuple[str, int | None]:
+        proc = self._proc
+        req_w_fd = self._req_w_fd
+        resp_r_fd = self._resp_r_fd
+        stderr_file = self._stderr_file
+        self._proc = None
+        self._req_w_fd = None
+        self._resp_r_fd = None
+        self._stderr_file = None
+        self._resp_buf.clear()
+
+        for fd in (req_w_fd, resp_r_fd):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+        returncode: int | None = None
+        if proc is not None:
+            if wait_first and proc.returncode is None and _HAS_WAITID_NOWAIT:
+                _wait_exit_no_reap(proc.pid, _SHUTDOWN_WAIT_TIMEOUT_S)
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            try:
+                returncode = proc.wait(timeout=2.0)
+            except Exception:
+                returncode = proc.poll()
+
+        detail = ""
+        if read_stderr_from is not None and stderr_file is not None:
+            detail = _read_stderr_slice(stderr_file, read_stderr_from)
+
+        if stderr_file is not None:
+            with contextlib.suppress(Exception):
+                stderr_file.close()
+        return detail, returncode
+
+    def _reap_dirty_proc(self) -> None:
+        proc = self._proc
+        req_w_fd = self._req_w_fd
+        resp_r_fd = self._resp_r_fd
+        stderr_file = self._stderr_file
+        self._proc = None
+        self._req_w_fd = None
+        self._resp_r_fd = None
+        self._stderr_file = None
+        self._resp_buf.clear()
+
+        if req_w_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(req_w_fd)
+
+        if proc is not None and proc.returncode is None:
+            if _HAS_WAITID_NOWAIT:
+                _wait_exit_no_reap(proc.pid, _SHUTDOWN_WAIT_TIMEOUT_S)
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2.0)
+            else:
+                try:
+                    proc.wait(timeout=_SHUTDOWN_WAIT_TIMEOUT_S)
+                except Exception:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=2.0)
+
+        if resp_r_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(resp_r_fd)
+        if stderr_file is not None:
+            with contextlib.suppress(Exception):
+                stderr_file.close()
+
+    def _shutdown_proc(self) -> None:
+        proc = self._proc
+        req_w_fd = self._req_w_fd
+        resp_r_fd = self._resp_r_fd
+        stderr_file = self._stderr_file
+        self._proc = None
+        self._req_w_fd = None
+        self._resp_r_fd = None
+        self._stderr_file = None
+        self._resp_buf.clear()
+
+        if req_w_fd is not None:
+            if proc is not None and proc.poll() is None:
+                data = b'{"cmd":"shutdown"}\n'
+                view = memoryview(data)
+                off = 0
+                deadline = time.monotonic() + _SHUTDOWN_WRITE_TIMEOUT_S
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(req_w_fd, selectors.EVENT_WRITE)
+                    while off < len(view):
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0 or not sel.select(timeout=rem):
+                            break
+                        try:
+                            n = os.write(req_w_fd, view[off:])
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            break
+                        if n == 0:
+                            break
+                        off += n
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    sel.close()
+            with contextlib.suppress(OSError):
+                os.close(req_w_fd)
+
+        if proc is not None and proc.returncode is None:
+            if _HAS_WAITID_NOWAIT:
+                _wait_exit_no_reap(proc.pid, _SHUTDOWN_WAIT_TIMEOUT_S)
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2.0)
+            else:
+                try:
+                    proc.wait(timeout=_SHUTDOWN_WAIT_TIMEOUT_S)
+                except Exception:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=2.0)
+
+        if resp_r_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(resp_r_fd)
+        if stderr_file is not None:
+            with contextlib.suppress(Exception):
+                stderr_file.close()
+
+    def request(
+        self,
+        req: dict[str, Any],
+        *,
+        status_path: Path,
+        timeout: float,
+        default_label: str,
+    ) -> dict[str, Any]:
+        req_bytes = (
+            json.dumps(
+                {"req": req, "status_path": str(status_path)},
+                ensure_ascii=True,
+                allow_nan=False,
+            ).encode("ascii")
+            + b"\n"
+        )
+        deadline = time.monotonic() + timeout
+        self._ensure_proc(
+            deadline=deadline,
+            req=req,
+            status_path=status_path,
+            timeout=timeout,
+            default_label=default_label,
+        )
+        if self._resp_buf:
+            self._kill_and_reap()
+            self._spawn(
+                deadline=deadline,
+                req=req,
+                status_path=status_path,
+                timeout=timeout,
+                default_label=default_label,
+            )
+            if self._resp_buf:
+                self._kill_and_reap()
+                raise BenchmarkRuntimeError(
+                    solution_label=default_label,
+                    size=int(req.get("size", 0)),
+                    stratum=str(req.get("stratum", "")),
+                    traceback_text=(
+                        "Protocol desync: unexpected buffered bytes from worker."
+                    ),
+                )
+        assert self._proc is not None
+        assert self._req_w_fd is not None
+        assert self._resp_r_fd is not None
+        assert self._stderr_file is not None
+
+        req_w_fd = self._req_w_fd
+        resp_r_fd = self._resp_r_fd
+        start_offset = os.fstat(self._stderr_file.fileno()).st_size
+
+        write_view = memoryview(req_bytes)
+        write_off = 0
+        write_len = len(write_view)
+        resp_line: bytes | None = None
+        eof = False
+        write_err: OSError | None = None
+
+        try:
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(req_w_fd, selectors.EVENT_WRITE, "write")
+                sel.register(resp_r_fd, selectors.EVENT_READ, "read")
+                while resp_line is None:
+                    nl = self._resp_buf.find(b"\n")
+                    if nl != -1:
+                        if nl > _MAX_RESP_LINE_BYTES:
+                            self._kill_and_reap()
+                            raise BenchmarkRuntimeError(
+                                solution_label=default_label,
+                                size=int(req.get("size", 0)),
+                                stratum=str(req.get("stratum", "")),
+                                traceback_text=(
+                                    f"Worker response exceeded {_MAX_RESP_LINE_BYTES} bytes."
+                                ),
+                            )
+                        resp_line = bytes(self._resp_buf[:nl])
+                        del self._resp_buf[: nl + 1]
+                        break
+                    if eof:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise _SessionTimeout()
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        raise _SessionTimeout()
+                    for key, _mask in events:
+                        if key.data == "write":
+                            try:
+                                n = os.write(req_w_fd, write_view[write_off:])
+                            except BlockingIOError:
+                                continue
+                            except OSError as exc:
+                                write_err = exc
+                                with contextlib.suppress(KeyError, ValueError):
+                                    sel.unregister(req_w_fd)
+                                continue
+                            if n == 0:
+                                write_err = BrokenPipeError("Pipe write returned 0 bytes")
+                                with contextlib.suppress(KeyError, ValueError):
+                                    sel.unregister(req_w_fd)
+                                continue
+                            write_off += n
+                            if write_off >= write_len:
+                                with contextlib.suppress(KeyError, ValueError):
+                                    sel.unregister(req_w_fd)
+                        elif key.data == "read":
+                            try:
+                                chunk = os.read(resp_r_fd, 65536)
+                            except BlockingIOError:
+                                continue
+                            except OSError as exc:
+                                eof = True
+                                if write_err is None:
+                                    write_err = exc
+                                with contextlib.suppress(KeyError, ValueError):
+                                    sel.unregister(resp_r_fd)
+                                continue
+                            if not chunk:
+                                eof = True
+                                with contextlib.suppress(KeyError, ValueError):
+                                    sel.unregister(resp_r_fd)
+                                continue
+                            self._resp_buf.extend(chunk)
+                            nl = self._resp_buf.find(b"\n")
+                            if (nl != -1 and nl > _MAX_RESP_LINE_BYTES) or (
+                                nl == -1 and len(self._resp_buf) > _MAX_RESP_LINE_BYTES
+                            ):
+                                self._kill_and_reap()
+                                raise BenchmarkRuntimeError(
+                                    solution_label=default_label,
+                                    size=int(req.get("size", 0)),
+                                    stratum=str(req.get("stratum", "")),
+                                    traceback_text=(
+                                        f"Worker response exceeded {_MAX_RESP_LINE_BYTES} bytes."
+                                    ),
+                                )
+                            if nl != -1:
+                                resp_line = bytes(self._resp_buf[:nl])
+                                del self._resp_buf[: nl + 1]
+            except _SessionTimeout as exc:
+                self._kill_and_reap()
+                raise _build_timeout_error(
+                    status_path,
+                    req,
+                    timeout=timeout,
+                    default_label=default_label,
+                ) from exc
+            finally:
+                sel.close()
+
+            if resp_line is None:
+                detail, returncode = self._kill_and_reap(
+                    read_stderr_from=start_offset,
+                    wait_first=True,
+                )
+                if not detail:
+                    if write_err is not None:
+                        detail = (
+                            f"Worker pipe error ({type(write_err).__name__}: {write_err}) "
+                            f"(exit code {returncode})."
+                        )
+                    else:
+                        detail = (
+                            f"Worker exited with return code {returncode} "
+                            "without producing output."
+                        )
+                raise BenchmarkRuntimeError(
+                    solution_label=default_label,
+                    size=int(req.get("size", 0)),
+                    stratum=str(req.get("stratum", "")),
+                    traceback_text=detail,
+                )
+
+            try:
+                envelope = json.loads(resp_line.decode("utf-8"))
+            except Exception as exc:
+                self._kill_and_reap()
+                raise BenchmarkRuntimeError(
+                    solution_label=default_label,
+                    size=int(req.get("size", 0)),
+                    stratum=str(req.get("stratum", "")),
+                    traceback_text=f"Corrupt worker result JSON: {exc}",
+                ) from exc
+
+            if (
+                not isinstance(envelope, dict)
+                or not envelope.get("ok", False)
+                or not isinstance(envelope.get("payload"), dict)
+            ):
+                self._kill_and_reap()
+                raise BenchmarkRuntimeError(
+                    solution_label=default_label,
+                    size=int(req.get("size", 0)),
+                    stratum=str(req.get("stratum", "")),
+                    traceback_text=f"Corrupt worker response envelope: {envelope!r}",
+                )
+
+            if write_off < write_len:
+                self._kill_and_reap()
+            elif bool(envelope.get("dirty", False)):
+                self._reap_dirty_proc()
+
+            return _unwrap_worker_result(
+                envelope["payload"], req=req, default_label=default_label
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                status_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                status_path.with_name(f".{status_path.name}.tmp").unlink(missing_ok=True)
+
+
+_ACTIVE_WORKER: ContextVar[_WorkerSession | None] = ContextVar(
+    "_ACTIVE_WORKER", default=None
+)
+
+
+def _invoke_worker(
+    req: dict[str, Any],
+    *,
+    work_dir: Path,
+    seq_id: int,
+    timeout: float,
+    default_label: str,
+) -> dict[str, Any]:
+    status_path = work_dir / f"status_{seq_id}.json"
+    session = _ACTIVE_WORKER.get()
+    if session is not None:
+        return session.request(
+            req,
+            status_path=status_path,
+            timeout=timeout,
+            default_label=default_label,
+        )
+
+    req_path = work_dir / f"req_{seq_id}.json"
+    res_path = work_dir / f"res_{seq_id}.json"
+
+    req_path.write_text(json.dumps(req), encoding="utf-8")
+    env = _build_worker_env()
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "leetbench._worker",
+            str(req_path),
+            str(res_path),
+            str(status_path),
+        ],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            proc.communicate(timeout=2.0)
+        except Exception:
+            proc.wait()
+
+        raise _build_timeout_error(
+            status_path,
+            req,
+            timeout=timeout,
+            default_label=default_label,
+        ) from exc
+
+    if not res_path.exists():
+        detail = (stderr or stdout or "").strip()
+        if not detail:
+            detail = f"Worker exited with return code {proc.returncode} without producing output."
+        raise BenchmarkRuntimeError(
+            solution_label=default_label,
+            size=int(req.get("size", 0)),
+            stratum=str(req.get("stratum", "")),
+            traceback_text=detail,
+        )
+
+    try:
+        data = json.loads(res_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise BenchmarkRuntimeError(
+            solution_label=default_label,
+            size=int(req.get("size", 0)),
+            stratum=str(req.get("stratum", "")),
+            traceback_text=f"Corrupt worker result JSON: {exc}",
+        ) from exc
+
+    return _unwrap_worker_result(data, req=req, default_label=default_label)
 
 
 def _build_profile_result(
@@ -1235,6 +1880,64 @@ def _generate_compare_conclusions(
     return conclusions
 
 
+def _resolve_dataset_offline(
+    offline: bool,
+    worker_config_ref: dict[str, Any] | None,
+    config_input: Any,
+) -> bool:
+    if offline or (worker_config_ref or {}).get("offline", False):
+        return True
+    from leetbench.config_api import BenchmarkConfig as _BenchmarkConfig
+
+    return isinstance(config_input, _BenchmarkConfig) and config_input.offline
+
+
+def _append_opcode_scaling(
+    target: list[ScalingResult],
+    op_pts: list[tuple[int, int]],
+    *,
+    stratum: str,
+) -> None:
+    if len(op_pts) < 4:
+        return
+    min_op_n = min(n for n, _ in op_pts)
+    max_op_n = max(n for n, _ in op_pts)
+    if min_op_n > 0 and (max_op_n / min_op_n) >= 4.0:
+        target.append(fit_opcode_scaling(op_pts, stratum=stratum))
+
+
+def _build_config_summary(
+    *,
+    config: LoadedConfig,
+    summary_file_path: str,
+    summary_config_ref: dict[str, Any] | None,
+    measured_sizes: list[int],
+    samples: int,
+    warmup: int,
+    seed: int,
+    timeout: float,
+) -> ConfigSummary:
+    return ConfigSummary(
+        file_path=summary_file_path,
+        sizes=measured_sizes,
+        strata=list(config.strata),
+        samples=samples,
+        warmup=warmup,
+        seed=seed,
+        timeout_s=float(timeout),
+        has_validate=config.has_validate,
+        has_compare_outputs=config.has_compare_outputs,
+        input_type=config.input_type,
+        sizes_explicit=config.sizes_explicit,
+        config_ref=summary_config_ref,
+        problem_id=config.problem_id,
+        problem_slug=config.problem_slug,
+        official_constraints=config.official_constraints,
+        tier=config.tier,
+        source=config.source,
+    )
+
+
 def run_benchmark(
     solution_path: str | Path,
     config_path: str | Path | ProblemSpec | BenchmarkConfig | dict[str, Any],
@@ -1270,250 +1973,251 @@ def run_benchmark(
 
     with tempfile.TemporaryDirectory(prefix="leetbench_run_") as tmp_dir_str:
         work_dir = Path(tmp_dir_str)
-        (
-            config,
-            summary_file_path,
-            summary_config_ref,
-            worker_config_path,
-            worker_config_ref,
-        ) = _resolve_runner_config(
-            config_path,
-            sizes=sizes,
-            strata=strata,
-            work_dir=work_dir,
-            unordered=unordered,
-            offline=offline,
-        )
-        _validate_and_warn_sizes(config)
-        validate_generator_compatibility(sol.info, config, seed=seed)
-        validation_passed: bool | None = True if config.has_validate else None
-        seq_id = 0
-
-        if config.tier == "dataset":
-            _emit_progress(
-                progress,
-                f"Validating against static dataset cases ({config.problem_slug})...",
-            )
-            seq_id += 1
-            eff_ds_offline = bool(
-                offline or (worker_config_ref or {}).get("offline", False)
-            )
-            if not eff_ds_offline:
-                from leetbench.config_api import BenchmarkConfig as _BenchmarkConfig
-
-                eff_ds_offline = (
-                    isinstance(config_path, _BenchmarkConfig) and config_path.offline
+        with _WorkerSession() as session:
+            token = _ACTIVE_WORKER.set(session)
+            try:
+                (
+                    config,
+                    summary_file_path,
+                    summary_config_ref,
+                    worker_config_path,
+                    worker_config_ref,
+                ) = _resolve_runner_config(
+                    config_path,
+                    sizes=sizes,
+                    strata=strata,
+                    work_dir=work_dir,
+                    unordered=unordered,
+                    offline=offline,
                 )
-            ds_res = _invoke_worker(
-                {
-                    "mode": "validate_dataset",
-                    "solution_path": sol.info.file_path,
-                    "method": sol.info.method_name,
-                    "config_path": worker_config_path,
-                    "config_ref": worker_config_ref,
-                    "recursion_limit": recursion_limit,
-                    "unordered": bool(config.unordered or unordered),
-                    "offline": eff_ds_offline,
-                    "size": 0,
-                    "stratum": "dataset",
-                    "solution_label": "solution",
-                },
-                work_dir=work_dir,
-                seq_id=seq_id,
-                timeout=max(float(timeout), 30.0),
-                default_label="solution",
-            )
-            validation_passed = ds_res.get("validation_passed")
-            cases_validated = int(ds_res.get("cases_validated", 0))
-            raw_note = ds_res.get("note")
-            if isinstance(raw_note, str) and raw_note.strip():
-                validation_note = raw_note.strip()
+                _validate_and_warn_sizes(config)
+                validate_generator_compatibility(sol.info, config, seed=seed)
+                validation_passed: bool | None = True if config.has_validate else None
+                seq_id = 0
 
-        if config.sizes_explicit and config.has_validate:
-            for stratum in config.strata:
-                for size in config.sizes:
+                if config.tier == "dataset":
                     _emit_progress(
                         progress,
-                        f"Validating correctness (size={size}, stratum={stratum})...",
+                        f"Validating against static dataset cases ({config.problem_slug})...",
                     )
                     seq_id += 1
-                    res = _invoke_worker(
+                    eff_ds_offline = _resolve_dataset_offline(
+                        offline, worker_config_ref, config_path
+                    )
+                    ds_res = _invoke_worker(
                         {
-                            "mode": "validate_single",
+                            "mode": "validate_dataset",
                             "solution_path": sol.info.file_path,
                             "method": sol.info.method_name,
                             "config_path": worker_config_path,
                             "config_ref": worker_config_ref,
                             "recursion_limit": recursion_limit,
-                            "size": size,
-                            "stratum": stratum,
-                            "seed": seed,
-                            "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
+                            "unordered": bool(config.unordered or unordered),
+                            "offline": eff_ds_offline,
+                            "size": 0,
+                            "stratum": "dataset",
                             "solution_label": "solution",
                         },
                         work_dir=work_dir,
                         seq_id=seq_id,
-                        timeout=float(timeout),
+                        timeout=max(float(timeout), 30.0),
                         default_label="solution",
                     )
-                    cases_validated += int(res.get("cases_validated", 0))
+                    validation_passed = ds_res.get("validation_passed")
+                    cases_validated = int(ds_res.get("cases_validated", 0))
+                    raw_note = ds_res.get("note")
+                    if isinstance(raw_note, str) and raw_note.strip():
+                        validation_note = raw_note.strip()
 
-        ordered_sizes = list(config.sizes) if config.sizes_explicit else sorted(config.sizes)
-        for stratum in config.strata:
-            completed_in_stratum = 0
-            for size in ordered_sizes:
-                if (not config.sizes_explicit) and config.has_validate:
+                if config.sizes_explicit and config.has_validate:
+                    for stratum in config.strata:
+                        for size in config.sizes:
+                            _emit_progress(
+                                progress,
+                                f"Validating correctness (size={size}, stratum={stratum})...",
+                            )
+                            seq_id += 1
+                            res = _invoke_worker(
+                                {
+                                    "mode": "validate_single",
+                                    "solution_path": sol.info.file_path,
+                                    "method": sol.info.method_name,
+                                    "config_path": worker_config_path,
+                                    "config_ref": worker_config_ref,
+                                    "recursion_limit": recursion_limit,
+                                    "size": size,
+                                    "stratum": stratum,
+                                    "seed": seed,
+                                    "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
+                                    "solution_label": "solution",
+                                },
+                                work_dir=work_dir,
+                                seq_id=seq_id,
+                                timeout=float(timeout),
+                                default_label="solution",
+                            )
+                            cases_validated += int(res.get("cases_validated", 0))
+
+                ordered_sizes = (
+                    list(config.sizes) if config.sizes_explicit else sorted(config.sizes)
+                )
+                for stratum in config.strata:
+                    for completed_in_stratum, size in enumerate(ordered_sizes, start=1):
+                        if (not config.sizes_explicit) and config.has_validate:
+                            _emit_progress(
+                                progress,
+                                f"Validating correctness (size={size}, stratum={stratum})...",
+                            )
+                            seq_id += 1
+                            val_res = _invoke_worker(
+                                {
+                                    "mode": "validate_single",
+                                    "solution_path": sol.info.file_path,
+                                    "method": sol.info.method_name,
+                                    "config_path": worker_config_path,
+                                    "config_ref": worker_config_ref,
+                                    "recursion_limit": recursion_limit,
+                                    "size": size,
+                                    "stratum": stratum,
+                                    "seed": seed,
+                                    "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
+                                    "solution_label": "solution",
+                                },
+                                work_dir=work_dir,
+                                seq_id=seq_id,
+                                timeout=float(timeout),
+                                default_label="solution",
+                            )
+                            cases_validated += int(val_res.get("cases_validated", 0))
+
+                        _emit_progress(
+                            progress,
+                            f"Measuring runtime & memory (size={size}, stratum={stratum})...",
+                        )
+                        seq_id += 1
+                        t_start = time.monotonic()
+                        res = _invoke_worker(
+                            {
+                                "mode": "measure_single",
+                                "solution_path": sol.info.file_path,
+                                "method": sol.info.method_name,
+                                "config_path": worker_config_path,
+                                "config_ref": worker_config_ref,
+                                "recursion_limit": recursion_limit,
+                                "size": size,
+                                "stratum": stratum,
+                                "samples": samples,
+                                "warmup": warmup,
+                                "seed": seed,
+                                "solution_label": "solution",
+                            },
+                            work_dir=work_dir,
+                            seq_id=seq_id,
+                            timeout=float(timeout),
+                            default_label="solution",
+                        )
+                        worker_elapsed = max(
+                            0.0, (time.monotonic() - t_start) - session.last_spawn_s
+                        )
+                        timing = _compute_timing_stats(
+                            res["raw_ns"],
+                            inner_reps=int(res.get("inner_reps", 1)),
+                        )
+                        memory = MemoryStats(
+                            measured=True,
+                            current_bytes=int(res["current_bytes"]),
+                            peak_bytes=int(res["peak_bytes"]),
+                            note=MEMORY_NOTE,
+                        )
+
+                        seq_id += 1
+                        op_stats, ran_opcodes = _run_opcodes_nonfatal(
+                            solution_path=sol.info.file_path,
+                            method=sol.info.method_name,
+                            config_path=worker_config_path,
+                            config_ref=worker_config_ref,
+                            recursion_limit=recursion_limit,
+                            size=size,
+                            stratum=stratum,
+                            seed=seed,
+                            timeout=float(timeout),
+                            median_ns=timing.median_ns,
+                            work_dir=work_dir,
+                            seq_id=seq_id,
+                            solution_label="solution",
+                        )
+                        if ran_opcodes:
+                            _emit_progress(
+                                progress,
+                                f"Counted Python opcodes (size={size}, stratum={stratum})",
+                            )
+                        else:
+                            seq_id -= 1
+
+                        measurements.append(
+                            SizeMeasurement(
+                                size=size,
+                                stratum=stratum,
+                                timing=timing,
+                                memory=memory,
+                                opcodes=op_stats,
+                            )
+                        )
+
+                        if (
+                            not config.sizes_explicit
+                            and completed_in_stratum >= 1
+                            and _exceeded_adaptive_budget(
+                                worker_elapsed=worker_elapsed,
+                                max_med=timing.median_ns,
+                                samples=samples,
+                                warmup=warmup,
+                                timeout=float(timeout),
+                            )
+                        ):
+                            _emit_progress(
+                                progress,
+                                f"Stopping adaptive ladder after size={size} (stratum={stratum}) within budget",
+                            )
+                            break
+
+                measured_sizes = (
+                    sorted({m.size for m in measurements})
+                    if measurements
+                    else list(config.sizes)
+                )
+
+                if profile:
+                    prof_stratum = config.strata[0]
+                    stratum0_sizes = [
+                        m.size for m in measurements if m.stratum == prof_stratum
+                    ]
+                    prof_size = max(stratum0_sizes) if stratum0_sizes else measured_sizes[-1]
                     _emit_progress(
                         progress,
-                        f"Validating correctness (size={size}, stratum={stratum})...",
+                        f"Profiling hotspots (size={prof_size}, stratum={prof_stratum})...",
                     )
                     seq_id += 1
-                    val_res = _invoke_worker(
-                        {
-                            "mode": "validate_single",
-                            "solution_path": sol.info.file_path,
-                            "method": sol.info.method_name,
-                            "config_path": worker_config_path,
-                            "config_ref": worker_config_ref,
-                            "recursion_limit": recursion_limit,
-                            "size": size,
-                            "stratum": stratum,
-                            "seed": seed,
-                            "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
-                            "solution_label": "solution",
-                        },
+                    profile_result = _run_profiling_nonfatal(
+                        solution_path=sol.info.file_path,
+                        method=sol.info.method_name,
+                        config_path=worker_config_path,
+                        config_ref=worker_config_ref,
+                        recursion_limit=recursion_limit,
+                        size=prof_size,
+                        stratum=prof_stratum,
+                        seed=seed,
+                        timeout=float(timeout),
                         work_dir=work_dir,
                         seq_id=seq_id,
-                        timeout=float(timeout),
-                        default_label="solution",
-                    )
-                    cases_validated += int(val_res.get("cases_validated", 0))
-
-                _emit_progress(
-                    progress,
-                    f"Measuring runtime & memory (size={size}, stratum={stratum})...",
-                )
-                seq_id += 1
-                t_start = time.monotonic()
-                res = _invoke_worker(
-                    {
-                        "mode": "measure_single",
-                        "solution_path": sol.info.file_path,
-                        "method": sol.info.method_name,
-                        "config_path": worker_config_path,
-                        "config_ref": worker_config_ref,
-                        "recursion_limit": recursion_limit,
-                        "size": size,
-                        "stratum": stratum,
-                        "samples": samples,
-                        "warmup": warmup,
-                        "seed": seed,
-                        "solution_label": "solution",
-                    },
-                    work_dir=work_dir,
-                    seq_id=seq_id,
-                    timeout=float(timeout),
-                    default_label="solution",
-                )
-                worker_elapsed = time.monotonic() - t_start
-                timing = _compute_timing_stats(
-                    res["raw_ns"],
-                    inner_reps=int(res.get("inner_reps", 1)),
-                )
-                memory = MemoryStats(
-                    measured=True,
-                    current_bytes=int(res["current_bytes"]),
-                    peak_bytes=int(res["peak_bytes"]),
-                    note=MEMORY_NOTE,
-                )
-
-                seq_id += 1
-                op_stats, ran_opcodes = _run_opcodes_nonfatal(
-                    solution_path=sol.info.file_path,
-                    method=sol.info.method_name,
-                    config_path=worker_config_path,
-                    config_ref=worker_config_ref,
-                    recursion_limit=recursion_limit,
-                    size=size,
-                    stratum=stratum,
-                    seed=seed,
-                    timeout=float(timeout),
-                    median_ns=timing.median_ns,
-                    work_dir=work_dir,
-                    seq_id=seq_id,
-                    solution_label="solution",
-                )
-                if ran_opcodes:
-                    _emit_progress(
-                        progress,
-                        f"Counted Python opcodes (size={size}, stratum={stratum})",
+                        solution_label="solution",
                     )
                 else:
-                    seq_id -= 1
-
-                measurements.append(
-                    SizeMeasurement(
-                        size=size,
-                        stratum=stratum,
-                        timing=timing,
-                        memory=memory,
-                        opcodes=op_stats,
+                    profile_result = _build_profile_result(
+                        enabled=False, size=None, stratum=None
                     )
-                )
-                completed_in_stratum += 1
-
-                if (
-                    not config.sizes_explicit
-                    and completed_in_stratum >= 1
-                    and _exceeded_adaptive_budget(
-                        worker_elapsed=worker_elapsed,
-                        max_med=timing.median_ns,
-                        samples=samples,
-                        warmup=warmup,
-                        timeout=float(timeout),
-                    )
-                ):
-                    _emit_progress(
-                        progress,
-                        f"Stopping adaptive ladder after size={size} (stratum={stratum}) within budget",
-                    )
-                    break
-
-        measured_sizes = (
-            sorted({m.size for m in measurements})
-            if measurements
-            else list(config.sizes)
-        )
-
-        if profile:
-            prof_stratum = config.strata[0]
-            stratum0_sizes = [
-                m.size for m in measurements if m.stratum == prof_stratum
-            ]
-            prof_size = max(stratum0_sizes) if stratum0_sizes else measured_sizes[-1]
-            _emit_progress(
-                progress,
-                f"Profiling hotspots (size={prof_size}, stratum={prof_stratum})...",
-            )
-            seq_id += 1
-            profile_result = _run_profiling_nonfatal(
-                solution_path=sol.info.file_path,
-                method=sol.info.method_name,
-                config_path=worker_config_path,
-                config_ref=worker_config_ref,
-                recursion_limit=recursion_limit,
-                size=prof_size,
-                stratum=prof_stratum,
-                seed=seed,
-                timeout=float(timeout),
-                work_dir=work_dir,
-                seq_id=seq_id,
-                solution_label="solution",
-            )
-        else:
-            profile_result = _build_profile_result(
-                enabled=False, size=None, stratum=None
-            )
+            finally:
+                _ACTIVE_WORKER.reset(token)
 
     _emit_progress(progress, "Analyzing scaling and AST diagnostics...")
     scaling: list[ScalingResult] = []
@@ -1540,32 +2244,19 @@ def run_benchmark(
             and m.opcodes.agreed
             and m.opcodes.opcodes is not None
         ]
-        if len(op_pts) >= 4:
-            min_op_n = min(n for n, _ in op_pts)
-            max_op_n = max(n for n, _ in op_pts)
-            if min_op_n > 0 and (max_op_n / min_op_n) >= 4.0:
-                opcode_scaling.append(fit_opcode_scaling(op_pts, stratum=stratum))
+        _append_opcode_scaling(opcode_scaling, op_pts, stratum=stratum)
 
     diagnostics = analyze_ast(sol.info.file_path)
 
-    cfg_summary = ConfigSummary(
-        file_path=summary_file_path,
-        sizes=measured_sizes,
-        strata=list(config.strata),
+    cfg_summary = _build_config_summary(
+        config=config,
+        summary_file_path=summary_file_path,
+        summary_config_ref=summary_config_ref,
+        measured_sizes=measured_sizes,
         samples=samples,
         warmup=warmup,
         seed=seed,
-        timeout_s=float(timeout),
-        has_validate=config.has_validate,
-        has_compare_outputs=config.has_compare_outputs,
-        input_type=config.input_type,
-        sizes_explicit=config.sizes_explicit,
-        config_ref=summary_config_ref,
-        problem_id=config.problem_id,
-        problem_slug=config.problem_slug,
-        official_constraints=config.official_constraints,
-        tier=config.tier,
-        source=config.source,
+        timeout=timeout,
     )
 
     result = RunResult(
@@ -1630,341 +2321,342 @@ def compare_solutions(
 
     with tempfile.TemporaryDirectory(prefix="leetbench_cmp_") as tmp_dir_str:
         work_dir = Path(tmp_dir_str)
-        (
-            config,
-            summary_file_path,
-            summary_config_ref,
-            worker_config_path,
-            worker_config_ref,
-        ) = _resolve_runner_config(
-            config_path,
-            sizes=sizes,
-            strata=strata,
-            work_dir=work_dir,
-            unordered=unordered,
-            offline=offline,
-        )
-        _validate_and_warn_sizes(config)
-        validate_generator_compatibility(sol_a.info, config, seed=seed)
-        validate_generator_compatibility(sol_b.info, config, seed=seed)
-        seq_id = 0
-
-        if config.tier == "dataset":
-            ds_timeout = max(float(timeout), 30.0)
-            static_counts: list[int] = []
-            eff_ds_offline = bool(
-                offline or (worker_config_ref or {}).get("offline", False)
-            )
-            if not eff_ds_offline:
-                from leetbench.config_api import BenchmarkConfig as _BenchmarkConfig
-
-                eff_ds_offline = (
-                    isinstance(config_path, _BenchmarkConfig) and config_path.offline
+        with _WorkerSession() as session:
+            token = _ACTIVE_WORKER.set(session)
+            try:
+                (
+                    config,
+                    summary_file_path,
+                    summary_config_ref,
+                    worker_config_path,
+                    worker_config_ref,
+                ) = _resolve_runner_config(
+                    config_path,
+                    sizes=sizes,
+                    strata=strata,
+                    work_dir=work_dir,
+                    unordered=unordered,
+                    offline=offline,
                 )
-            for sol_obj, lbl in ((sol_a, "solution_a"), (sol_b, "solution_b")):
+                _validate_and_warn_sizes(config)
+                validate_generator_compatibility(sol_a.info, config, seed=seed)
+                validate_generator_compatibility(sol_b.info, config, seed=seed)
+                seq_id = 0
+
+                if config.tier == "dataset":
+                    ds_timeout = max(float(timeout), 30.0)
+                    static_counts: list[int] = []
+                    eff_ds_offline = _resolve_dataset_offline(
+                        offline, worker_config_ref, config_path
+                    )
+                    for sol_obj, lbl in ((sol_a, "solution_a"), (sol_b, "solution_b")):
+                        _emit_progress(
+                            progress,
+                            f"Validating {lbl} against static dataset cases ({config.problem_slug})...",
+                        )
+                        seq_id += 1
+                        ds_res = _invoke_worker(
+                            {
+                                "mode": "validate_dataset",
+                                "solution_path": sol_obj.info.file_path,
+                                "method": sol_obj.info.method_name,
+                                "config_path": worker_config_path,
+                                "config_ref": worker_config_ref,
+                                "recursion_limit": recursion_limit,
+                                "unordered": bool(config.unordered or unordered),
+                                "offline": eff_ds_offline,
+                                "size": 0,
+                                "stratum": "dataset",
+                                "solution_label": lbl,
+                            },
+                            work_dir=work_dir,
+                            seq_id=seq_id,
+                            timeout=ds_timeout,
+                            default_label=lbl,
+                        )
+                        if ds_res.get("validation_passed") is True:
+                            static_counts.append(int(ds_res.get("cases_validated", 0)))
+                        raw_note = ds_res.get("note")
+                        if dataset_note is None and isinstance(raw_note, str) and raw_note.strip():
+                            dataset_note = raw_note.strip()
+                    if len(static_counts) == 2:
+                        cases_checked += static_counts[0]
+
+                if config.sizes_explicit:
+                    for stratum in config.strata:
+                        for size in config.sizes:
+                            _emit_progress(
+                                progress,
+                                f"Differential check (size={size}, stratum={stratum})...",
+                            )
+                            seq_id += 1
+                            diff_res = _invoke_worker(
+                                {
+                                    "mode": "differential_pair",
+                                    "solution_a_path": sol_a.info.file_path,
+                                    "solution_b_path": sol_b.info.file_path,
+                                    "method_a": sol_a.info.method_name,
+                                    "method_b": sol_b.info.method_name,
+                                    "config_path": worker_config_path,
+                                    "config_ref": worker_config_ref,
+                                    "recursion_limit": recursion_limit,
+                                    "size": size,
+                                    "stratum": stratum,
+                                    "seed": seed,
+                                    "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
+                                },
+                                work_dir=work_dir,
+                                seq_id=seq_id,
+                                timeout=float(timeout),
+                                default_label="solution_a",
+                            )
+                            cases_checked += int(diff_res.get("cases_checked", 0))
+
+                ordered_sizes = (
+                    list(config.sizes) if config.sizes_explicit else sorted(config.sizes)
+                )
+                for stratum in config.strata:
+                    for completed_in_stratum, size in enumerate(ordered_sizes, start=1):
+                        if not config.sizes_explicit:
+                            _emit_progress(
+                                progress,
+                                f"Differential check (size={size}, stratum={stratum})...",
+                            )
+                            seq_id += 1
+                            diff_res = _invoke_worker(
+                                {
+                                    "mode": "differential_pair",
+                                    "solution_a_path": sol_a.info.file_path,
+                                    "solution_b_path": sol_b.info.file_path,
+                                    "method_a": sol_a.info.method_name,
+                                    "method_b": sol_b.info.method_name,
+                                    "config_path": worker_config_path,
+                                    "config_ref": worker_config_ref,
+                                    "recursion_limit": recursion_limit,
+                                    "size": size,
+                                    "stratum": stratum,
+                                    "seed": seed,
+                                    "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
+                                },
+                                work_dir=work_dir,
+                                seq_id=seq_id,
+                                timeout=float(timeout),
+                                default_label="solution_a",
+                            )
+                            cases_checked += int(diff_res.get("cases_checked", 0))
+
+                        _emit_progress(
+                            progress,
+                            f"Measuring A/B pair (size={size}, stratum={stratum})...",
+                        )
+                        seq_id += 1
+                        t_start = time.monotonic()
+                        cmp_res = _invoke_worker(
+                            {
+                                "mode": "compare_pair",
+                                "solution_a_path": sol_a.info.file_path,
+                                "solution_b_path": sol_b.info.file_path,
+                                "method_a": sol_a.info.method_name,
+                                "method_b": sol_b.info.method_name,
+                                "config_path": worker_config_path,
+                                "config_ref": worker_config_ref,
+                                "recursion_limit": recursion_limit,
+                                "size": size,
+                                "stratum": stratum,
+                                "samples": samples,
+                                "warmup": warmup,
+                                "seed": seed,
+                            },
+                            work_dir=work_dir,
+                            seq_id=seq_id,
+                            timeout=float(timeout),
+                            default_label="solution_a",
+                        )
+                        worker_elapsed = max(
+                            0.0, (time.monotonic() - t_start) - session.last_spawn_s
+                        )
+                        stats_a = _compute_timing_stats(
+                            cmp_res["raw_a_ns"],
+                            inner_reps=int(cmp_res.get("inner_reps_a", 1)),
+                        )
+                        stats_b = _compute_timing_stats(
+                            cmp_res["raw_b_ns"],
+                            inner_reps=int(cmp_res.get("inner_reps_b", 1)),
+                        )
+                        mem_a_raw = cmp_res["mem_a"]
+                        mem_b_raw = cmp_res["mem_b"]
+                        memory_a = MemoryStats(
+                            measured=True,
+                            current_bytes=int(mem_a_raw["current_bytes"]),
+                            peak_bytes=int(mem_a_raw["peak_bytes"]),
+                            note=MEMORY_NOTE,
+                        )
+                        memory_b = MemoryStats(
+                            measured=True,
+                            current_bytes=int(mem_b_raw["current_bytes"]),
+                            peak_bytes=int(mem_b_raw["peak_bytes"]),
+                            note=MEMORY_NOTE,
+                        )
+
+                        seq_id += 1
+                        op_a, ran_op_a = _run_opcodes_nonfatal(
+                            solution_path=sol_a.info.file_path,
+                            method=sol_a.info.method_name,
+                            config_path=worker_config_path,
+                            config_ref=worker_config_ref,
+                            recursion_limit=recursion_limit,
+                            size=size,
+                            stratum=stratum,
+                            seed=seed,
+                            timeout=float(timeout),
+                            median_ns=stats_a.median_ns,
+                            work_dir=work_dir,
+                            seq_id=seq_id,
+                            solution_label="solution_a",
+                        )
+                        if not ran_op_a:
+                            seq_id -= 1
+
+                        seq_id += 1
+                        op_b, ran_op_b = _run_opcodes_nonfatal(
+                            solution_path=sol_b.info.file_path,
+                            method=sol_b.info.method_name,
+                            config_path=worker_config_path,
+                            config_ref=worker_config_ref,
+                            recursion_limit=recursion_limit,
+                            size=size,
+                            stratum=stratum,
+                            seed=seed,
+                            timeout=float(timeout),
+                            median_ns=stats_b.median_ns,
+                            work_dir=work_dir,
+                            seq_id=seq_id,
+                            solution_label="solution_b",
+                        )
+                        if not ran_op_b:
+                            seq_id -= 1
+
+                        if ran_op_a or ran_op_b:
+                            _emit_progress(
+                                progress,
+                                f"Counted Python opcodes (size={size}, stratum={stratum})",
+                            )
+
+                        measured_rows.append(
+                            {
+                                "size": size,
+                                "stratum": stratum,
+                                "stats_a": stats_a,
+                                "stats_b": stats_b,
+                                "memory_a": memory_a,
+                                "memory_b": memory_b,
+                                "opcodes_a": op_a,
+                                "opcodes_b": op_b,
+                            }
+                        )
+
+                        max_med = max(stats_a.median_ns, stats_b.median_ns)
+                        if (
+                            not config.sizes_explicit
+                            and completed_in_stratum >= 1
+                            and _exceeded_adaptive_budget(
+                                worker_elapsed=worker_elapsed,
+                                max_med=max_med,
+                                samples=samples,
+                                warmup=warmup,
+                                timeout=float(timeout),
+                            )
+                        ):
+                            _emit_progress(
+                                progress,
+                                f"Stopping adaptive ladder after size={size} (stratum={stratum}) within budget",
+                            )
+                            break
+
+                measured_sizes = (
+                    sorted({int(r["size"]) for r in measured_rows})
+                    if measured_rows
+                    else list(config.sizes)
+                )
+
+                aa_stratum = config.strata[0]
+                aa_stratum_sizes = sorted(
+                    {int(r["size"]) for r in measured_rows if r["stratum"] == aa_stratum}
+                )
+                aa_pool = aa_stratum_sizes if aa_stratum_sizes else measured_sizes
+                aa_size = aa_pool[min(len(aa_pool) // 2, len(aa_pool) - 1)]
+
                 _emit_progress(
                     progress,
-                    f"Validating {lbl} against static dataset cases ({config.problem_slug})...",
+                    f"Measuring A/A noise floor (size={aa_size}, stratum={aa_stratum})...",
                 )
                 seq_id += 1
-                ds_res = _invoke_worker(
-                    {
-                        "mode": "validate_dataset",
-                        "solution_path": sol_obj.info.file_path,
-                        "method": sol_obj.info.method_name,
-                        "config_path": worker_config_path,
-                        "config_ref": worker_config_ref,
-                        "recursion_limit": recursion_limit,
-                        "unordered": bool(config.unordered or unordered),
-                        "offline": eff_ds_offline,
-                        "size": 0,
-                        "stratum": "dataset",
-                        "solution_label": lbl,
-                    },
-                    work_dir=work_dir,
-                    seq_id=seq_id,
-                    timeout=ds_timeout,
-                    default_label=lbl,
-                )
-                if ds_res.get("validation_passed") is True:
-                    static_counts.append(int(ds_res.get("cases_validated", 0)))
-                raw_note = ds_res.get("note")
-                if dataset_note is None and isinstance(raw_note, str) and raw_note.strip():
-                    dataset_note = raw_note.strip()
-            if len(static_counts) == 2:
-                cases_checked += static_counts[0]
-
-        if config.sizes_explicit:
-            for stratum in config.strata:
-                for size in config.sizes:
-                    _emit_progress(
-                        progress,
-                        f"Differential check (size={size}, stratum={stratum})...",
-                    )
-                    seq_id += 1
-                    diff_res = _invoke_worker(
-                        {
-                            "mode": "differential_pair",
-                            "solution_a_path": sol_a.info.file_path,
-                            "solution_b_path": sol_b.info.file_path,
-                            "method_a": sol_a.info.method_name,
-                            "method_b": sol_b.info.method_name,
-                            "config_path": worker_config_path,
-                            "config_ref": worker_config_ref,
-                            "recursion_limit": recursion_limit,
-                            "size": size,
-                            "stratum": stratum,
-                            "seed": seed,
-                            "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
-                        },
-                        work_dir=work_dir,
-                        seq_id=seq_id,
-                        timeout=float(timeout),
-                        default_label="solution_a",
-                    )
-                    cases_checked += int(diff_res.get("cases_checked", 0))
-
-        ordered_sizes = list(config.sizes) if config.sizes_explicit else sorted(config.sizes)
-        for stratum in config.strata:
-            completed_in_stratum = 0
-            for size in ordered_sizes:
-                if not config.sizes_explicit:
-                    _emit_progress(
-                        progress,
-                        f"Differential check (size={size}, stratum={stratum})...",
-                    )
-                    seq_id += 1
-                    diff_res = _invoke_worker(
-                        {
-                            "mode": "differential_pair",
-                            "solution_a_path": sol_a.info.file_path,
-                            "solution_b_path": sol_b.info.file_path,
-                            "method_a": sol_a.info.method_name,
-                            "method_b": sol_b.info.method_name,
-                            "config_path": worker_config_path,
-                            "config_ref": worker_config_ref,
-                            "recursion_limit": recursion_limit,
-                            "size": size,
-                            "stratum": stratum,
-                            "seed": seed,
-                            "cases_per_stratum": _DEFAULT_CASES_PER_STRATUM,
-                        },
-                        work_dir=work_dir,
-                        seq_id=seq_id,
-                        timeout=float(timeout),
-                        default_label="solution_a",
-                    )
-                    cases_checked += int(diff_res.get("cases_checked", 0))
-
-                _emit_progress(
-                    progress,
-                    f"Measuring A/B pair (size={size}, stratum={stratum})...",
-                )
-                seq_id += 1
-                t_start = time.monotonic()
-                cmp_res = _invoke_worker(
-                    {
-                        "mode": "compare_pair",
-                        "solution_a_path": sol_a.info.file_path,
-                        "solution_b_path": sol_b.info.file_path,
-                        "method_a": sol_a.info.method_name,
-                        "method_b": sol_b.info.method_name,
-                        "config_path": worker_config_path,
-                        "config_ref": worker_config_ref,
-                        "recursion_limit": recursion_limit,
-                        "size": size,
-                        "stratum": stratum,
-                        "samples": samples,
-                        "warmup": warmup,
-                        "seed": seed,
-                    },
-                    work_dir=work_dir,
-                    seq_id=seq_id,
-                    timeout=float(timeout),
-                    default_label="solution_a",
-                )
-                worker_elapsed = time.monotonic() - t_start
-                stats_a = _compute_timing_stats(
-                    cmp_res["raw_a_ns"],
-                    inner_reps=int(cmp_res.get("inner_reps_a", 1)),
-                )
-                stats_b = _compute_timing_stats(
-                    cmp_res["raw_b_ns"],
-                    inner_reps=int(cmp_res.get("inner_reps_b", 1)),
-                )
-                mem_a_raw = cmp_res["mem_a"]
-                mem_b_raw = cmp_res["mem_b"]
-                memory_a = MemoryStats(
-                    measured=True,
-                    current_bytes=int(mem_a_raw["current_bytes"]),
-                    peak_bytes=int(mem_a_raw["peak_bytes"]),
-                    note=MEMORY_NOTE,
-                )
-                memory_b = MemoryStats(
-                    measured=True,
-                    current_bytes=int(mem_b_raw["current_bytes"]),
-                    peak_bytes=int(mem_b_raw["peak_bytes"]),
-                    note=MEMORY_NOTE,
-                )
-
-                seq_id += 1
-                op_a, ran_op_a = _run_opcodes_nonfatal(
-                    solution_path=sol_a.info.file_path,
-                    method=sol_a.info.method_name,
+                aa_noise_floor = _measure_aa_noise_floor(
+                    sol_a_path=sol_a.info.file_path,
+                    method_a=sol_a.info.method_name,
                     config_path=worker_config_path,
                     config_ref=worker_config_ref,
                     recursion_limit=recursion_limit,
-                    size=size,
-                    stratum=stratum,
+                    size=aa_size,
+                    stratum=aa_stratum,
+                    samples=samples,
+                    warmup=warmup,
                     seed=seed,
                     timeout=float(timeout),
-                    median_ns=stats_a.median_ns,
                     work_dir=work_dir,
                     seq_id=seq_id,
-                    solution_label="solution_a",
+                    progress=progress,
                 )
-                if not ran_op_a:
-                    seq_id -= 1
 
-                seq_id += 1
-                op_b, ran_op_b = _run_opcodes_nonfatal(
-                    solution_path=sol_b.info.file_path,
-                    method=sol_b.info.method_name,
-                    config_path=worker_config_path,
-                    config_ref=worker_config_ref,
-                    recursion_limit=recursion_limit,
-                    size=size,
-                    stratum=stratum,
-                    seed=seed,
-                    timeout=float(timeout),
-                    median_ns=stats_b.median_ns,
-                    work_dir=work_dir,
-                    seq_id=seq_id,
-                    solution_label="solution_b",
-                )
-                if not ran_op_b:
-                    seq_id -= 1
-
-                if ran_op_a or ran_op_b:
+                if profile:
+                    prof_stratum = config.strata[0]
+                    prof_sizes = [
+                        int(r["size"]) for r in measured_rows if r["stratum"] == prof_stratum
+                    ]
+                    prof_size = max(prof_sizes) if prof_sizes else measured_sizes[-1]
                     _emit_progress(
                         progress,
-                        f"Counted Python opcodes (size={size}, stratum={stratum})",
+                        f"Profiling hotspots (size={prof_size}, stratum={prof_stratum})...",
                     )
-
-                measured_rows.append(
-                    {
-                        "size": size,
-                        "stratum": stratum,
-                        "stats_a": stats_a,
-                        "stats_b": stats_b,
-                        "memory_a": memory_a,
-                        "memory_b": memory_b,
-                        "opcodes_a": op_a,
-                        "opcodes_b": op_b,
-                    }
-                )
-                completed_in_stratum += 1
-
-                max_med = max(stats_a.median_ns, stats_b.median_ns)
-                if (
-                    not config.sizes_explicit
-                    and completed_in_stratum >= 1
-                    and _exceeded_adaptive_budget(
-                        worker_elapsed=worker_elapsed,
-                        max_med=max_med,
-                        samples=samples,
-                        warmup=warmup,
+                    seq_id += 1
+                    profile_a = _run_profiling_nonfatal(
+                        solution_path=sol_a.info.file_path,
+                        method=sol_a.info.method_name,
+                        config_path=worker_config_path,
+                        config_ref=worker_config_ref,
+                        recursion_limit=recursion_limit,
+                        size=prof_size,
+                        stratum=prof_stratum,
+                        seed=seed,
                         timeout=float(timeout),
+                        work_dir=work_dir,
+                        seq_id=seq_id,
+                        solution_label="solution_a",
                     )
-                ):
-                    _emit_progress(
-                        progress,
-                        f"Stopping adaptive ladder after size={size} (stratum={stratum}) within budget",
+                    seq_id += 1
+                    profile_b = _run_profiling_nonfatal(
+                        solution_path=sol_b.info.file_path,
+                        method=sol_b.info.method_name,
+                        config_path=worker_config_path,
+                        config_ref=worker_config_ref,
+                        recursion_limit=recursion_limit,
+                        size=prof_size,
+                        stratum=prof_stratum,
+                        seed=seed,
+                        timeout=float(timeout),
+                        work_dir=work_dir,
+                        seq_id=seq_id,
+                        solution_label="solution_b",
                     )
-                    break
-
-        measured_sizes = (
-            sorted({int(r["size"]) for r in measured_rows})
-            if measured_rows
-            else list(config.sizes)
-        )
-
-        aa_stratum = config.strata[0]
-        aa_stratum_sizes = sorted(
-            {int(r["size"]) for r in measured_rows if r["stratum"] == aa_stratum}
-        )
-        aa_pool = aa_stratum_sizes if aa_stratum_sizes else measured_sizes
-        aa_size = aa_pool[min(len(aa_pool) // 2, len(aa_pool) - 1)]
-
-        _emit_progress(
-            progress,
-            f"Measuring A/A noise floor (size={aa_size}, stratum={aa_stratum})...",
-        )
-        seq_id += 1
-        aa_noise_floor = _measure_aa_noise_floor(
-            sol_a_path=sol_a.info.file_path,
-            method_a=sol_a.info.method_name,
-            config_path=worker_config_path,
-            config_ref=worker_config_ref,
-            recursion_limit=recursion_limit,
-            size=aa_size,
-            stratum=aa_stratum,
-            samples=samples,
-            warmup=warmup,
-            seed=seed,
-            timeout=float(timeout),
-            work_dir=work_dir,
-            seq_id=seq_id,
-            progress=progress,
-        )
-
-        if profile:
-            prof_stratum = config.strata[0]
-            prof_sizes = [
-                int(r["size"]) for r in measured_rows if r["stratum"] == prof_stratum
-            ]
-            prof_size = max(prof_sizes) if prof_sizes else measured_sizes[-1]
-            _emit_progress(
-                progress,
-                f"Profiling hotspots (size={prof_size}, stratum={prof_stratum})...",
-            )
-            seq_id += 1
-            profile_a = _run_profiling_nonfatal(
-                solution_path=sol_a.info.file_path,
-                method=sol_a.info.method_name,
-                config_path=worker_config_path,
-                config_ref=worker_config_ref,
-                recursion_limit=recursion_limit,
-                size=prof_size,
-                stratum=prof_stratum,
-                seed=seed,
-                timeout=float(timeout),
-                work_dir=work_dir,
-                seq_id=seq_id,
-                solution_label="solution_a",
-            )
-            seq_id += 1
-            profile_b = _run_profiling_nonfatal(
-                solution_path=sol_b.info.file_path,
-                method=sol_b.info.method_name,
-                config_path=worker_config_path,
-                config_ref=worker_config_ref,
-                recursion_limit=recursion_limit,
-                size=prof_size,
-                stratum=prof_stratum,
-                seed=seed,
-                timeout=float(timeout),
-                work_dir=work_dir,
-                seq_id=seq_id,
-                solution_label="solution_b",
-            )
-        else:
-            profile_a = _build_profile_result(
-                enabled=False, size=None, stratum=None
-            )
-            profile_b = _build_profile_result(
-                enabled=False, size=None, stratum=None
-            )
+                else:
+                    profile_a = _build_profile_result(
+                        enabled=False, size=None, stratum=None
+                    )
+                    profile_b = _build_profile_result(
+                        enabled=False, size=None, stratum=None
+                    )
+            finally:
+                _ACTIVE_WORKER.reset(token)
 
     _emit_progress(progress, "Computing bootstrap verdicts, scaling, and AST diagnostics...")
     comparisons: list[ComparisonEntry] = [
@@ -2026,11 +2718,7 @@ def compare_solutions(
             and c.opcodes_a.agreed
             and c.opcodes_a.opcodes is not None
         ]
-        if len(op_pts_a) >= 4:
-            min_n_a = min(n for n, _ in op_pts_a)
-            max_n_a = max(n for n, _ in op_pts_a)
-            if min_n_a > 0 and (max_n_a / min_n_a) >= 4.0:
-                opcode_scaling_a.append(fit_opcode_scaling(op_pts_a, stratum=stratum))
+        _append_opcode_scaling(opcode_scaling_a, op_pts_a, stratum=stratum)
 
         op_pts_b = [
             (c.size, c.opcodes_b.opcodes)
@@ -2040,11 +2728,7 @@ def compare_solutions(
             and c.opcodes_b.agreed
             and c.opcodes_b.opcodes is not None
         ]
-        if len(op_pts_b) >= 4:
-            min_n_b = min(n for n, _ in op_pts_b)
-            max_n_b = max(n for n, _ in op_pts_b)
-            if min_n_b > 0 and (max_n_b / min_n_b) >= 4.0:
-                opcode_scaling_b.append(fit_opcode_scaling(op_pts_b, stratum=stratum))
+        _append_opcode_scaling(opcode_scaling_b, op_pts_b, stratum=stratum)
 
     diagnostics_a = analyze_ast(sol_a.info.file_path)
     diagnostics_b = analyze_ast(sol_b.info.file_path)
@@ -2057,24 +2741,15 @@ def compare_solutions(
         mismatch=None,
     )
 
-    cfg_summary = ConfigSummary(
-        file_path=summary_file_path,
-        sizes=measured_sizes,
-        strata=list(config.strata),
+    cfg_summary = _build_config_summary(
+        config=config,
+        summary_file_path=summary_file_path,
+        summary_config_ref=summary_config_ref,
+        measured_sizes=measured_sizes,
         samples=samples,
         warmup=warmup,
         seed=seed,
-        timeout_s=float(timeout),
-        has_validate=config.has_validate,
-        has_compare_outputs=config.has_compare_outputs,
-        input_type=config.input_type,
-        sizes_explicit=config.sizes_explicit,
-        config_ref=summary_config_ref,
-        problem_id=config.problem_id,
-        problem_slug=config.problem_slug,
-        official_constraints=config.official_constraints,
-        tier=config.tier,
-        source=config.source,
+        timeout=timeout,
     )
 
     result = CompareResult(

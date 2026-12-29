@@ -4,8 +4,11 @@ import dataclasses
 import importlib
 import importlib.metadata
 import re
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from leetbench.models import ConfigValidationError
 from leetbench.problems.spec import (
@@ -412,6 +415,12 @@ def _normalize_alias_key(raw: str) -> str:
     return re.sub(r"[\s_]+", "-", raw.strip().lower())
 
 
+def _alias_keys(raw: str) -> tuple[str, str, str]:
+    lowered = raw.strip().lower()
+    normalized = _normalize_alias_key(raw)
+    return (lowered, normalized, normalized.replace("-", ""))
+
+
 def _build_alias_map() -> dict[str, str]:
     mapping: dict[str, str] = {}
     for meta in _META_ENTRIES:
@@ -425,10 +434,7 @@ def _build_alias_map() -> dict[str, str]:
             *meta.aliases,
         ]
         for cand in candidates:
-            lowered = cand.strip().lower()
-            normalized = _normalize_alias_key(cand)
-            compact = normalized.replace("-", "")
-            for key in (lowered, normalized, compact):
+            for key in _alias_keys(cand):
                 if key:
                     mapping.setdefault(key, meta.slug)
     return mapping
@@ -468,7 +474,7 @@ def _ensure_dataset_catalog() -> tuple[
         m = raw_method.strip()
         if not m:
             return
-        for key in (m.lower(), _normalize_alias_key(m), _normalize_alias_key(m).replace("-", "")):
+        for key in _alias_keys(m):
             if key:
                 method_counts[key] = method_counts.get(key, 0) + 1
 
@@ -490,11 +496,7 @@ def _ensure_dataset_catalog() -> tuple[
         m = raw_method.strip()
         if not m:
             return True
-        return any(
-            method_counts.get(key, 0) > 1
-            for key in (m.lower(), _normalize_alias_key(m), _normalize_alias_key(m).replace("-", ""))
-            if key
-        )
+        return any(method_counts.get(key, 0) > 1 for key in _alias_keys(m) if key)
 
     by_slug: dict[str, ProblemMeta] = {}
     by_id: dict[int, ProblemMeta] = {}
@@ -557,19 +559,13 @@ def _ensure_dataset_catalog() -> tuple[
             meta.title,
         )
         for cand in primary_cands:
-            lowered = cand.strip().lower()
-            normalized = _normalize_alias_key(cand)
-            compact = normalized.replace("-", "")
-            for key in (lowered, normalized, compact):
+            for key in _alias_keys(cand):
                 if key:
                     alias_map.setdefault(key, meta.slug)
 
     for meta in metas:
         for cand in meta.aliases:
-            lowered = cand.strip().lower()
-            normalized = _normalize_alias_key(cand)
-            compact = normalized.replace("-", "")
-            for key in (lowered, normalized, compact):
+            for key in _alias_keys(cand):
                 if key:
                     alias_map.setdefault(key, meta.slug)
 
@@ -703,7 +699,7 @@ def list_problems(
     for meta in pool:
         if tag_norm is not None and tag_norm not in (t.lower() for t in meta.tags):
             continue
-        if list_norm is not None and list_norm not in (l.lower() for l in meta.lists):
+        if list_norm is not None and list_norm not in (lst.lower() for lst in meta.lists):
             continue
         if kind_norm is not None and meta.kind.lower() != kind_norm:
             continue
@@ -756,6 +752,13 @@ def _apply_unordered(spec: ProblemSpec, unordered: bool) -> ProblemSpec:
     return dataclasses.replace(spec, unordered=True, compare_outputs=cmp_fn)
 
 
+def _safe_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns if path.is_file() else 0
+    except OSError:
+        return 0
+
+
 def _load_dataset_spec(
     meta: ProblemMeta,
     *,
@@ -769,11 +772,7 @@ def _load_dataset_spec(
     from leetbench.generators import DEFAULT_STRATA
 
     db_path = get_cache_db_path()
-    try:
-        db_mtime = db_path.stat().st_mtime_ns if db_path.is_file() else 0
-    except OSError:
-        db_mtime = 0
-    cache_key = (str(db_path), db_mtime, meta.slug, bool(include_cases))
+    cache_key = (str(db_path), _safe_mtime_ns(db_path), meta.slug, bool(include_cases))
     cached = _DATASET_SPEC_CACHE.get(cache_key)
     if cached is not None:
         return _apply_unordered(cached, unordered)
@@ -831,11 +830,9 @@ def _load_dataset_spec(
         dataset_cases=cases,
         unordered=False,
     )
-    try:
-        new_mtime = db_path.stat().st_mtime_ns if db_path.is_file() else 0
-    except OSError:
-        new_mtime = 0
-    _DATASET_SPEC_CACHE[(str(db_path), new_mtime, meta.slug, bool(include_cases))] = spec
+    _DATASET_SPEC_CACHE[
+        (str(db_path), _safe_mtime_ns(db_path), meta.slug, bool(include_cases))
+    ] = spec
     return _apply_unordered(spec, unordered)
 
 
@@ -868,7 +865,7 @@ def get_problem(
                     raise ConfigValidationError(
                         f"Entry point {ep.name!r} returned "
                         f"{type(loaded).__name__}, expected ProblemSpec"
-                    )
+                    ) from None
                 _EP_CACHE[ep_name_norm] = loaded
                 _LOADED_CACHE[loaded.slug] = loaded
                 return _apply_unordered(loaded, unordered)
