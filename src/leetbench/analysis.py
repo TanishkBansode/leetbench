@@ -206,6 +206,7 @@ def _classify_medians(
     y: list[float],
     *,
     enforce_min_span: bool = True,
+    min_span_ns: float = 200.0,
 ) -> tuple[
     str,
     bool,
@@ -350,7 +351,7 @@ def _classify_medians(
     growth_ratio = max(y) / max(min(y), 1e-9)
     span_ns = max(y) - min(y)
 
-    strong_growth = (not enforce_min_span or span_ns >= 200.0) and any(
+    strong_growth = (not enforce_min_span or span_ns >= min_span_ns) and any(
         c.r2 is not None and c.r2 >= 0.95 and c.nrmse < (o1_fit.nrmse - 0.04)
         for c in valid_growth
     )
@@ -368,7 +369,7 @@ def _classify_medians(
             candidates,
         )
 
-    if enforce_min_span and span_ns < 200.0:
+    if enforce_min_span and span_ns < min_span_ns:
         # Rank by relative RMSE (nrmse); BIC's k*log(m) penalty cancels
         # across these equal-k growth models, so it cannot separate them.
         ranked_growth = sorted(valid_growth, key=lambda c: c.nrmse)
@@ -378,7 +379,7 @@ def _classify_medians(
             "inconclusive",
             True,
             (
-                f"Total observed runtime span ({span_ns:.1f} ns < 200.0 ns) is too small to "
+                f"Total observed runtime span ({span_ns:.1f} ns < {min_span_ns:.1f} ns) is too small to "
                 "separate genuine asymptotic scaling from sub-microsecond timer quantization "
                 "or call-overhead jitter."
             ),
@@ -486,6 +487,7 @@ def _fit_complexity_impl(
     bootstrap_seed: int = 42,
     bootstrap_threshold: float = 0.75,
     enforce_min_span: bool = True,
+    min_span_ns: float = 200.0,
     disclaimer: str = SCALING_DISCLAIMER,
 ) -> ScalingResult:
     if iqrs_ns is not None and len(iqrs_ns) != len(points):
@@ -614,6 +616,7 @@ def _fit_complexity_impl(
         sizes_used,
         y,
         enforce_min_span=enforce_min_span,
+        min_span_ns=min_span_ns,
     )
 
     if point_inconc:
@@ -641,6 +644,7 @@ def _fit_complexity_impl(
                 sizes_used,
                 boot_medians,
                 enforce_min_span=enforce_min_span,
+                min_span_ns=min_span_ns,
             )
             counts[boot_cls] = counts.get(boot_cls, 0) + 1
 
@@ -725,6 +729,7 @@ def fit_complexity(
     bootstrap_iterations: int = 300,
     bootstrap_seed: int = 42,
     bootstrap_threshold: float = 0.75,
+    min_span_ns: float = 200.0,
 ) -> ScalingResult:
     """Fit empirical runtime scaling against standard asymptotic complexity models."""
     return _fit_complexity_impl(
@@ -736,6 +741,7 @@ def fit_complexity(
         bootstrap_seed=bootstrap_seed,
         bootstrap_threshold=bootstrap_threshold,
         enforce_min_span=True,
+        min_span_ns=min_span_ns,
         disclaimer=SCALING_DISCLAIMER,
     )
 
@@ -1679,6 +1685,24 @@ class _ScopeAnalyzer(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def analyze_ast_source(
+    source: str,
+    filename: str = "<solution>",
+) -> list[DiagnosticWarning]:
+    """Run static AST heuristic diagnostics on Python solution source text."""
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError as exc:
+        raise SolutionDiscoveryError(
+            f"Syntax error while parsing {filename}: {exc}"
+        ) from exc
+
+    analyzer = _ScopeAnalyzer()
+    analyzer.visit(tree)
+    analyzer.warnings.sort(key=lambda w: (w.line, w.col, w.code))
+    return analyzer.warnings
+
+
 def analyze_ast(file_path: str | Path) -> list[DiagnosticWarning]:
     """Run static AST heuristic diagnostics on a Python solution file."""
     resolved = Path(file_path).expanduser().resolve()
@@ -1694,14 +1718,4 @@ def analyze_ast(file_path: str | Path) -> list[DiagnosticWarning]:
             f"Could not read solution file {resolved}: {exc}"
         ) from exc
 
-    try:
-        tree = ast.parse(source, filename=str(resolved))
-    except SyntaxError as exc:
-        raise SolutionDiscoveryError(
-            f"Syntax error while parsing {resolved}: {exc}"
-        ) from exc
-
-    analyzer = _ScopeAnalyzer()
-    analyzer.visit(tree)
-    analyzer.warnings.sort(key=lambda w: (w.line, w.col, w.code))
-    return analyzer.warnings
+    return analyze_ast_source(source, filename=str(resolved))

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from leetbench import generators, validators
 from leetbench.analysis import (
     OPCODE_NOTE,
@@ -8,7 +10,6 @@ from leetbench.analysis import (
     fit_opcode_scaling,
 )
 from leetbench.config_api import BenchmarkConfig, Stratum
-from leetbench.datasets.cache import is_split_cached, sync_dataset_cache
 from leetbench.discovery import (
     DEFAULT_ADAPTIVE_SIZES,
     discover_config,
@@ -58,7 +59,6 @@ from leetbench.reporting import (
     format_run_report,
     to_json_dict,
 )
-from leetbench.runner import compare_solutions, run_benchmark
 from leetbench.structures import (
     GraphNode,
     ListNode,
@@ -79,6 +79,34 @@ from leetbench.templates import (
     get_template_meta,
     list_templates,
 )
+
+if TYPE_CHECKING:
+    from leetbench.datasets.cache import is_split_cached, sync_dataset_cache
+    from leetbench.runner import compare_solutions, run_benchmark
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "is_split_cached": ("leetbench.datasets.cache", "is_split_cached"),
+    "sync_dataset_cache": ("leetbench.datasets.cache", "sync_dataset_cache"),
+    "run_benchmark": ("leetbench.runner", "run_benchmark"),
+    "compare_solutions": ("leetbench.runner", "compare_solutions"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is not None:
+        mod_name, attr_name = target
+        import importlib
+
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)
 
 __all__ = [
     # Version / submodules

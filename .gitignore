@@ -25,3 +25,14 @@ htmlcov/
 .DS_Store
 .vscode/
 .idea/
+
+# Frontend dependencies & generated build/runtime assets
+web/node_modules/
+web/dist/
+web/public/data/
+web/public/python/
+web/public/pyodide/
+web/test-results/
+web/playwright-report/
+web/tsconfig.tsbuildinfo
+

@@ -3,20 +3,8 @@ from __future__ import annotations
 import gzip
 import importlib.resources
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from leetbench.datasets.cache import (
-    DATASET_LICENSE,
-    DATASET_REPO,
-    VALID_SPLITS,
-    ensure_split_cached,
-    get_cache_db_path,
-    get_cache_dir,
-    get_cached_problem,
-    is_split_cached,
-    save_inferred_schema,
-    sync_dataset_cache,
-)
 from leetbench.datasets.spec import (
     SUPPORTED_PARAM_TYPES,
     DatasetGenerator,
@@ -31,6 +19,49 @@ from leetbench.datasets.spec import (
     validate_dataset_cases,
     validate_supported_param_types,
 )
+
+if TYPE_CHECKING:
+    from leetbench.datasets.cache import (
+        DATASET_LICENSE,
+        DATASET_REPO,
+        VALID_SPLITS,
+        ensure_split_cached,
+        get_cache_db_path,
+        get_cache_dir,
+        get_cached_problem,
+        is_split_cached,
+        save_inferred_schema,
+        sync_dataset_cache,
+    )
+
+_CACHE_EXPORTS: frozenset[str] = frozenset(
+    {
+        "DATASET_LICENSE",
+        "DATASET_REPO",
+        "VALID_SPLITS",
+        "ensure_split_cached",
+        "get_cache_db_path",
+        "get_cache_dir",
+        "get_cached_problem",
+        "is_split_cached",
+        "save_inferred_schema",
+        "sync_dataset_cache",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _CACHE_EXPORTS:
+        from leetbench.datasets import cache
+
+        val = getattr(cache, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)
 
 _CATALOG_CACHE: tuple[dict[str, Any], ...] | None = None
 
