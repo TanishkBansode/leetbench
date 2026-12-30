@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   DataManifest,
   ExampleEntry,
@@ -6,25 +6,34 @@ import type {
   TemplateEntry,
 } from "../types/bench";
 
-export type BrowserTab = "tier1" | "tier2" | "tier3" | "custom";
+export const PROBLEM_PAGE_SIZE = 50;
 
-export const TIER2_PAGE_SIZE = 50;
+type DropdownView = "problems" | "templates" | "examples";
+
+interface ProblemMetaSummary {
+  signature: string;
+  difficulty?: string;
+  description?: string;
+  constraints?: string;
+  unsupportedReason?: string | null;
+  caseInfo?: string;
+}
 
 interface ProblemBrowserProps {
-  activeTab: BrowserTab;
-  onTabChange: (tab: BrowserTab) => void;
   manifest: DataManifest | null;
-  tier1Problems: ProblemIndexEntry[];
-  tier2Problems: ProblemIndexEntry[] | null;
-  tier2Loading: boolean;
-  tier2Error: string | null;
+  curatedProblems: ProblemIndexEntry[];
+  allProblems: ProblemIndexEntry[] | null;
+  allProblemsLoading: boolean;
+  allProblemsError: string | null;
   templates: TemplateEntry[];
   examples: ExampleEntry[];
   selectedKey: string;
+  selectedLabel: string;
+  selectedMeta: ProblemMetaSummary | null;
   loadingProblemKey: string | null;
   canCustomizeInConfig: boolean;
-  onSelectTier1: (entry: ProblemIndexEntry) => void;
-  onSelectTier2: (entry: ProblemIndexEntry) => void;
+  onRequestAllProblems: () => void;
+  onSelectProblem: (entry: ProblemIndexEntry) => void;
   onSelectTemplate: (tpl: TemplateEntry) => void;
   onSelectExample: (ex: ExampleEntry) => void;
   onSelectBlankCustom: () => void;
@@ -32,64 +41,78 @@ interface ProblemBrowserProps {
 }
 
 export const ProblemBrowser: React.FC<ProblemBrowserProps> = ({
-  activeTab,
-  onTabChange,
   manifest,
-  tier1Problems,
-  tier2Problems,
-  tier2Loading,
-  tier2Error,
+  curatedProblems,
+  allProblems,
+  allProblemsLoading,
+  allProblemsError,
   templates,
   examples,
   selectedKey,
+  selectedLabel,
+  selectedMeta,
   loadingProblemKey,
   canCustomizeInConfig,
-  onSelectTier1,
-  onSelectTier2,
+  onRequestAllProblems,
+  onSelectProblem,
   onSelectTemplate,
   onSelectExample,
   onSelectBlankCustom,
   onCustomizeInConfig,
 }) => {
-  const [tier1Query, setTier1Query] = useState("");
-  const [tier2Query, setTier2Query] = useState("");
-  const [tier2Difficulty, setTier2Difficulty] = useState("ALL");
-  const [tier2Tag, setTier2Tag] = useState("ALL");
-  const [tier2Page, setTier2Page] = useState(1);
+  const [open, setOpen] = useState(false);
+  const [view, setView] = useState<DropdownView>("problems");
+  const [query, setQuery] = useState("");
+  const [difficulty, setDifficulty] = useState("ALL");
+  const [tag, setTag] = useState("ALL");
+  const [page, setPage] = useState(1);
 
-  const tier1Count = manifest?.counts.tier1 ?? (tier1Problems.length || 26);
-  const tier2Count = manifest?.counts.tier2 ?? (tier2Problems?.length || 2843);
-  const tier3Count = manifest?.counts.tier3_templates ?? (templates.length || 17);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const filteredTier1 = useMemo(() => {
-    const q = tier1Query.trim().toLowerCase();
-    if (!q) return tier1Problems;
-    return tier1Problems.filter(
-      (p) =>
-        String(p.id).includes(q) ||
-        p.slug.toLowerCase().includes(q) ||
-        p.title.toLowerCase().includes(q) ||
-        p.tags.some((t) => t.toLowerCase().includes(q)),
-    );
-  }, [tier1Problems, tier1Query]);
+  const totalCount =
+    manifest?.counts.total ??
+    (allProblems
+      ? allProblems.length +
+        curatedProblems.filter(
+          (c) => !allProblems.some((a) => a.slug === c.slug),
+        ).length
+      : curatedProblems.length);
 
-  const tier2Tags = useMemo(() => {
-    if (!tier2Problems) return [];
+  // Merge curated + full problem index seamlessly, keeping curated priority per slug.
+  const mergedProblems = useMemo(() => {
+    const bySlug = new Map<string, ProblemIndexEntry>();
+    for (const p of curatedProblems) {
+      bySlug.set(p.slug, p);
+    }
+    if (allProblems) {
+      for (const p of allProblems) {
+        if (!bySlug.has(p.slug)) {
+          bySlug.set(p.slug, p);
+        }
+      }
+    }
+    const list = Array.from(bySlug.values());
+    list.sort((a, b) => a.id - b.id || a.slug.localeCompare(b.slug));
+    return list;
+  }, [curatedProblems, allProblems]);
+
+  const availableTags = useMemo(() => {
     const set = new Set<string>();
-    for (const p of tier2Problems) {
+    for (const p of mergedProblems) {
       for (const t of p.tags) set.add(t);
     }
     return Array.from(set).sort();
-  }, [tier2Problems]);
+  }, [mergedProblems]);
 
-  const filteredTier2 = useMemo(() => {
-    if (!tier2Problems) return [];
-    const q = tier2Query.trim().toLowerCase();
-    return tier2Problems.filter((p) => {
-      if (tier2Difficulty !== "ALL" && p.difficulty !== tier2Difficulty) {
+  const filteredProblems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return mergedProblems.filter((p) => {
+      if (difficulty !== "ALL" && p.difficulty !== difficulty) {
         return false;
       }
-      if (tier2Tag !== "ALL" && !p.tags.includes(tier2Tag)) {
+      if (tag !== "ALL" && !p.tags.includes(tag)) {
         return false;
       }
       if (!q) return true;
@@ -97,385 +120,485 @@ export const ProblemBrowser: React.FC<ProblemBrowserProps> = ({
         String(p.id) === q ||
         String(p.id).includes(q) ||
         p.slug.toLowerCase().includes(q) ||
-        p.title.toLowerCase().includes(q)
+        p.title.toLowerCase().includes(q) ||
+        p.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [tier2Problems, tier2Query, tier2Difficulty, tier2Tag]);
+  }, [mergedProblems, query, difficulty, tag]);
 
-  const totalTier2Pages = Math.max(
+  const totalPages = Math.max(
     1,
-    Math.ceil(filteredTier2.length / TIER2_PAGE_SIZE),
+    Math.ceil(filteredProblems.length / PROBLEM_PAGE_SIZE),
   );
-  const safeTier2Page = Math.min(tier2Page, totalTier2Pages);
-  const pagedTier2 = useMemo(() => {
-    const start = (safeTier2Page - 1) * TIER2_PAGE_SIZE;
-    return filteredTier2.slice(start, start + TIER2_PAGE_SIZE);
-  }, [filteredTier2, safeTier2Page]);
+  const safePage = Math.min(page, totalPages);
+  const pagedProblems = useMemo(() => {
+    const start = (safePage - 1) * PROBLEM_PAGE_SIZE;
+    return filteredProblems.slice(start, start + PROBLEM_PAGE_SIZE);
+  }, [filteredProblems, safePage]);
 
-  const handleTabKeyDown = (
-    e: React.KeyboardEvent<HTMLButtonElement>,
-    idx: number,
-  ) => {
-    const order: BrowserTab[] = ["tier1", "tier2", "tier3", "custom"];
-    if (e.key === "ArrowRight") {
-      e.preventDefault();
-      onTabChange(order[(idx + 1) % order.length]);
-    } else if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      onTabChange(order[(idx - 1 + order.length) % order.length]);
+  // Close on outside click
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(ev.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  // Focus search box when dropdown opens to problems view
+  useEffect(() => {
+    if (open && view === "problems") {
+      searchInputRef.current?.focus();
+    }
+  }, [open, view]);
+
+  const handleToggleOpen = () => {
+    setOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setView("problems");
+      }
+      return next;
+    });
+  };
+
+  const handleSearchChange = (value: string) => {
+    setQuery(value);
+    setPage(1);
+    if (value.trim().length > 0 && allProblems === null && !allProblemsLoading) {
+      onRequestAllProblems();
     }
   };
 
+  const handleDifficultyChange = (value: string) => {
+    setDifficulty(value);
+    setPage(1);
+    if (value !== "ALL" && allProblems === null && !allProblemsLoading) {
+      onRequestAllProblems();
+    }
+  };
+
+  const handleTagChange = (value: string) => {
+    setTag(value);
+    setPage(1);
+    if (value !== "ALL" && allProblems === null && !allProblemsLoading) {
+      onRequestAllProblems();
+    }
+  };
+
+  const handlePickProblem = (entry: ProblemIndexEntry) => {
+    onSelectProblem(entry);
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  const handlePickTemplate = (tpl: TemplateEntry) => {
+    onSelectTemplate(tpl);
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  const handlePickExample = (ex: ExampleEntry) => {
+    onSelectExample(ex);
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  const handlePickBlankCustom = () => {
+    onSelectBlankCustom();
+    setOpen(false);
+  };
+
+  const isLoadingSelected = loadingProblemKey !== null;
+
   return (
-    <section className="panel browser-panel" aria-label="Problem browser">
-      <div className="panel-header-row">
-        <div
-          role="tablist"
-          aria-label="Problem tiers"
-          className="tier-tablist"
-        >
+    <section
+      className="problem-picker-bar"
+      aria-label="Problem selector"
+      ref={containerRef}
+    >
+      <div className="picker-row">
+        <div className="picker-trigger-wrap">
+          <label htmlFor="problem-picker-trigger" className="sr-only">
+            Select problem
+          </label>
           <button
+            ref={triggerRef}
+            id="problem-picker-trigger"
             type="button"
-            role="tab"
-            id="tab-tier1"
-            data-testid="tab-tier1"
-            aria-selected={activeTab === "tier1"}
-            className="tier-tab"
-            onClick={() => onTabChange("tier1")}
-            onKeyDown={(e) => handleTabKeyDown(e, 0)}
+            data-testid="problem-picker-trigger"
+            aria-haspopup="listbox"
+            aria-expanded={open}
+            aria-controls="problem-picker-menu"
+            className={`picker-trigger ${open ? "is-open" : ""}`}
+            onClick={handleToggleOpen}
           >
-            {`Tier 1 (Curated · ${tier1Count})`}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-tier2"
-            data-testid="tab-tier2"
-            aria-selected={activeTab === "tier2"}
-            className="tier-tab"
-            onClick={() => onTabChange("tier2")}
-            onKeyDown={(e) => handleTabKeyDown(e, 1)}
-          >
-            {`Tier 2 (Dataset · ${tier2Count.toLocaleString()})`}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-tier3"
-            data-testid="tab-tier3"
-            aria-selected={activeTab === "tier3"}
-            className="tier-tab"
-            onClick={() => onTabChange("tier3")}
-            onKeyDown={(e) => handleTabKeyDown(e, 2)}
-          >
-            {`Tier 3 (Templates · ${tier3Count})`}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-custom"
-            data-testid="tab-custom"
-            aria-selected={activeTab === "custom"}
-            className="tier-tab"
-            onClick={() => onTabChange("custom")}
-            onKeyDown={(e) => handleTabKeyDown(e, 3)}
-          >
-            Custom / Examples
-          </button>
-        </div>
-
-        {canCustomizeInConfig && (
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            data-testid="customize-config-btn"
-            onClick={onCustomizeInConfig}
-          >
-            Customize in config.py
-          </button>
-        )}
-      </div>
-
-      {/* Tier 1 Panel */}
-      {activeTab === "tier1" && (
-        <div
-          role="tabpanel"
-          aria-labelledby="tab-tier1"
-          className="browser-tabpanel"
-        >
-          <div className="filter-bar">
-            <input
-              type="search"
-              value={tier1Query}
-              onChange={(e) => setTier1Query(e.target.value)}
-              placeholder="Filter curated problems by ID, slug, title, or tag..."
-              aria-label="Filter Tier 1 problems"
-              data-testid="tier1-search"
-              className="text-input search-input"
-            />
-            <span className="filter-count">
-              {filteredTier1.length} of {tier1Problems.length}
-            </span>
-          </div>
-          <div className="problem-list" role="listbox" aria-label="Tier 1 problems">
-            {filteredTier1.map((p) => {
-              const key = `tier1:${p.slug}`;
-              const active = selectedKey === key;
-              const loading = loadingProblemKey === key;
-              return (
-                <button
-                  key={p.slug}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  data-testid={`problem-item-${p.slug}`}
-                  className={`problem-row ${active ? "is-selected" : ""}`}
-                  onClick={() => onSelectTier1(p)}
+            <div className="picker-trigger-main">
+              <strong
+                className="context-title"
+                data-testid="selected-problem-title"
+              >
+                {selectedLabel}
+              </strong>
+              {selectedMeta?.difficulty && (
+                <span
+                  className={`diff-badge diff-${selectedMeta.difficulty.toLowerCase()}`}
                 >
-                  <div className="problem-row-main">
-                    <span className="problem-id">#{p.id}</span>
-                    <span className="problem-title">{p.title}</span>
-                    <span className="problem-slug">{p.slug}</span>
-                  </div>
-                  <div className="problem-row-meta">
-                    <span className={`diff-badge diff-${p.difficulty.toLowerCase()}`}>
-                      {p.difficulty}
-                    </span>
-                    <span className="meta-chip">{p.method}()</span>
-                    {loading && <span className="meta-chip">Loading...</span>}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* Tier 2 Panel (Lazy loaded) */}
-      {activeTab === "tier2" && (
-        <div
-          role="tabpanel"
-          aria-labelledby="tab-tier2"
-          className="browser-tabpanel"
-        >
-          {tier2Loading && (
-            <div className="status-box" data-testid="tier2-loading">
-              Loading Tier-2 dataset index (2,843 problems)...
-            </div>
-          )}
-          {tier2Error && (
-            <div className="inline-error" role="alert">
-              {tier2Error}
-            </div>
-          )}
-          {tier2Problems && (
-            <>
-              <div className="filter-bar">
-                <input
-                  type="search"
-                  value={tier2Query}
-                  onChange={(e) => {
-                    setTier2Query(e.target.value);
-                    setTier2Page(1);
-                  }}
-                  placeholder="Search Tier 2 by ID, slug, or title..."
-                  aria-label="Search Tier 2 problems"
-                  data-testid="tier2-search"
-                  className="text-input search-input"
-                />
-                <select
-                  aria-label="Filter by difficulty"
-                  data-testid="tier2-difficulty"
-                  value={tier2Difficulty}
-                  onChange={(e) => {
-                    setTier2Difficulty(e.target.value);
-                    setTier2Page(1);
-                  }}
-                  className="compact-select"
-                >
-                  <option value="ALL">All difficulties</option>
-                  <option value="Easy">Easy</option>
-                  <option value="Medium">Medium</option>
-                  <option value="Hard">Hard</option>
-                </select>
-                <select
-                  aria-label="Filter by tag"
-                  data-testid="tier2-tag"
-                  value={tier2Tag}
-                  onChange={(e) => {
-                    setTier2Tag(e.target.value);
-                    setTier2Page(1);
-                  }}
-                  className="compact-select"
-                >
-                  <option value="ALL">All tags</option>
-                  {tier2Tags.map((tag) => (
-                    <option key={tag} value={tag}>
-                      {tag}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="problem-list" role="listbox" aria-label="Tier 2 problems">
-                {pagedTier2.map((p) => {
-                  const key = `tier2:${p.slug}`;
-                  const active = selectedKey === key;
-                  const loading = loadingProblemKey === key;
-                  return (
-                    <button
-                      key={p.slug}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      data-testid={`problem-item-${p.slug}`}
-                      className={`problem-row ${active ? "is-selected" : ""} ${
-                        !p.supported ? "is-unsupported" : ""
-                      }`}
-                      onClick={() => onSelectTier2(p)}
-                    >
-                      <div className="problem-row-main">
-                        <span className="problem-id">#{p.id}</span>
-                        <span className="problem-title">{p.title}</span>
-                        <span className="problem-slug">{p.slug}</span>
-                      </div>
-                      <div className="problem-row-meta">
-                        <span className={`diff-badge diff-${p.difficulty.toLowerCase()}`}>
-                          {p.difficulty}
-                        </span>
-                        {p.has_cases && p.case_count ? (
-                          <span className="meta-chip">{p.case_count} cases</span>
-                        ) : (
-                          <span className="meta-chip">Schema only</span>
-                        )}
-                        {!p.supported && (
-                          <span className="meta-chip chip-warn">Unsupported</span>
-                        )}
-                        {loading && <span className="meta-chip">Loading...</span>}
-                      </div>
-                    </button>
-                  );
-                })}
-                {pagedTier2.length === 0 && (
-                  <div className="empty-state-row">
-                    No Tier-2 problems match the current search and filters.
-                  </div>
-                )}
-              </div>
-
-              <div className="pagination-bar">
-                <span className="pagination-summary">
-                  {`Page ${safeTier2Page} of ${totalTier2Pages} · ${filteredTier2.length.toLocaleString()} matches`}
+                  {selectedMeta.difficulty}
                 </span>
-                <div className="pagination-actions">
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={safeTier2Page <= 1}
-                    onClick={() => setTier2Page((p) => Math.max(1, p - 1))}
-                  >
-                    Previous
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={safeTier2Page >= totalTier2Pages}
-                    onClick={() =>
-                      setTier2Page((p) => Math.min(totalTier2Pages, p + 1))
-                    }
-                  >
-                    Next
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
-      )}
+              )}
+              <code className="context-signature">
+                {selectedMeta?.signature ?? "Solution.solve(...)"}
+              </code>
+            </div>
+            <span className="picker-chevron" aria-hidden="true">
+              {isLoadingSelected ? "Loading…" : open ? "▴" : "▾"}
+            </span>
+          </button>
 
-      {/* Tier 3 Templates Panel */}
-      {activeTab === "tier3" && (
-        <div
-          role="tabpanel"
-          aria-labelledby="tab-tier3"
-          className="browser-tabpanel"
-        >
-          <div className="problem-list" role="listbox" aria-label="Tier 3 templates">
-            {templates.map((tpl) => {
-              const key = `template:${tpl.name}`;
-              const active = selectedKey === key;
-              return (
-                <button
-                  key={tpl.name}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  data-testid={`template-item-${tpl.name}`}
-                  className={`problem-row ${active ? "is-selected" : ""}`}
-                  onClick={() => onSelectTemplate(tpl)}
-                >
-                  <div className="problem-row-main">
-                    <span className="problem-id">{tpl.name}</span>
-                    <span className="problem-title">{tpl.description}</span>
+          {open && (
+            <div
+              id="problem-picker-menu"
+              data-testid="problem-picker-menu"
+              className="picker-dropdown"
+              role="dialog"
+              aria-label="Choose a problem"
+            >
+              {view === "problems" && (
+                <>
+                  <div className="picker-filter-bar">
+                    <input
+                      ref={searchInputRef}
+                      type="search"
+                      value={query}
+                      onChange={(e) => handleSearchChange(e.target.value)}
+                      placeholder="Search by #, name, or tag (e.g. 42, trapping rain water)..."
+                      aria-label="Search problems"
+                      data-testid="problem-search"
+                      className="text-input search-input"
+                    />
+                    <select
+                      aria-label="Filter by difficulty"
+                      data-testid="problem-difficulty"
+                      value={difficulty}
+                      onChange={(e) => handleDifficultyChange(e.target.value)}
+                      className="compact-select"
+                    >
+                      <option value="ALL">All levels</option>
+                      <option value="Easy">Easy</option>
+                      <option value="Medium">Medium</option>
+                      <option value="Hard">Hard</option>
+                    </select>
+                    <select
+                      aria-label="Filter by tag"
+                      data-testid="problem-tag"
+                      value={tag}
+                      onChange={(e) => handleTagChange(e.target.value)}
+                      className="compact-select"
+                    >
+                      <option value="ALL">All tags</option>
+                      {availableTags.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <div className="problem-row-meta">
-                    <span className="meta-chip">{tpl.method}()</span>
-                    <span className="meta-chip">
-                      {tpl.param_types.join(", ") || "custom"}
+
+                  {allProblemsLoading && (
+                    <div
+                      className="picker-status-strip"
+                      data-testid="problems-loading"
+                    >
+                      {`Loading all ${totalCount.toLocaleString()} problems...`}
+                    </div>
+                  )}
+                  {allProblemsError && (
+                    <div className="inline-error" role="alert">
+                      {allProblemsError}
+                    </div>
+                  )}
+
+                  <div
+                    className="problem-list picker-listbox"
+                    role="listbox"
+                    aria-label="Problems"
+                  >
+                    {pagedProblems.map((p) => {
+                      const key = `problem:${p.slug}`;
+                      const active =
+                        selectedKey === key ||
+                        selectedKey === `tier1:${p.slug}` ||
+                        selectedKey === `tier2:${p.slug}`;
+                      const loading =
+                        loadingProblemKey === `tier1:${p.slug}` ||
+                        loadingProblemKey === `tier2:${p.slug}`;
+                      return (
+                        <button
+                          key={p.slug}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          data-testid={`problem-item-${p.slug}`}
+                          className={`problem-row ${active ? "is-selected" : ""} ${
+                            !p.supported ? "is-unsupported" : ""
+                          }`}
+                          onClick={() => handlePickProblem(p)}
+                        >
+                          <div className="problem-row-main">
+                            <span className="problem-id">#{p.id}</span>
+                            <span className="problem-title">{p.title}</span>
+                          </div>
+                          <div className="problem-row-meta">
+                            <span
+                              className={`diff-badge diff-${p.difficulty.toLowerCase()}`}
+                            >
+                              {p.difficulty}
+                            </span>
+                            {p.has_cases && p.case_count ? (
+                              <span className="meta-chip">
+                                {p.case_count} tests
+                              </span>
+                            ) : (
+                              <span className="meta-chip">{p.method}()</span>
+                            )}
+                            {!p.supported && (
+                              <span className="meta-chip chip-warn">
+                                Unsupported
+                              </span>
+                            )}
+                            {loading && (
+                              <span className="meta-chip">Loading…</span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                    {pagedProblems.length === 0 && !allProblemsLoading && (
+                      <div className="empty-state-row">
+                        No problems match your search.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="picker-footer">
+                    <div className="picker-footer-left">
+                      {allProblems === null && !allProblemsLoading ? (
+                        <button
+                          type="button"
+                          className="link-btn"
+                          data-testid="load-all-problems-btn"
+                          onClick={onRequestAllProblems}
+                        >
+                          {`Show all ${totalCount.toLocaleString()} problems`}
+                        </button>
+                      ) : (
+                        <span className="pagination-summary">
+                          {totalPages > 1
+                            ? `Page ${safePage} of ${totalPages} · ${filteredProblems.length.toLocaleString()} matches`
+                            : `${filteredProblems.length.toLocaleString()} problems`}
+                        </span>
+                      )}
+
+                      {totalPages > 1 && (
+                        <div className="pagination-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={safePage <= 1}
+                            onClick={() => setPage((p) => Math.max(1, p - 1))}
+                          >
+                            Prev
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={safePage >= totalPages}
+                            onClick={() =>
+                              setPage((p) => Math.min(totalPages, p + 1))
+                            }
+                          >
+                            Next
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="picker-footer-right">
+                      <button
+                        type="button"
+                        className="link-btn"
+                        data-testid="open-templates-view-btn"
+                        onClick={() => setView("templates")}
+                      >
+                        Input templates
+                      </button>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        data-testid="open-examples-view-btn"
+                        onClick={() => setView("examples")}
+                      >
+                        Examples
+                      </button>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        data-testid="menu-custom-btn"
+                        onClick={handlePickBlankCustom}
+                      >
+                        Custom problem
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {view === "templates" && (
+                <>
+                  <div className="picker-subview-header">
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => setView("problems")}
+                    >
+                      ← Back to problems
+                    </button>
+                    <span className="picker-subview-title">
+                      Generic input templates (for unlisted problems)
                     </span>
                   </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
+                  <div
+                    className="problem-list picker-listbox"
+                    role="listbox"
+                    aria-label="Generic input templates"
+                  >
+                    {templates.map((tpl) => {
+                      const active = selectedKey === `template:${tpl.name}`;
+                      return (
+                        <button
+                          key={tpl.name}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          data-testid={`template-item-${tpl.name}`}
+                          className={`problem-row ${active ? "is-selected" : ""}`}
+                          onClick={() => handlePickTemplate(tpl)}
+                        >
+                          <div className="problem-row-main">
+                            <span className="problem-title">{tpl.name}</span>
+                            <span className="problem-slug">
+                              {tpl.description}
+                            </span>
+                          </div>
+                          <div className="problem-row-meta">
+                            <span className="meta-chip">{tpl.method}()</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
 
-      {/* Custom / Examples Panel */}
-      {activeTab === "custom" && (
-        <div
-          role="tabpanel"
-          aria-labelledby="tab-custom"
-          className="browser-tabpanel"
-        >
-          <div className="custom-actions-bar">
+              {view === "examples" && (
+                <>
+                  <div className="picker-subview-header">
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => setView("problems")}
+                    >
+                      ← Back to problems
+                    </button>
+                    <span className="picker-subview-title">
+                      Ready-to-run comparison examples
+                    </span>
+                  </div>
+                  <div
+                    className="problem-list picker-listbox"
+                    role="listbox"
+                    aria-label="Built-in examples"
+                  >
+                    {examples.map((ex) => {
+                      const active = selectedKey === `example:${ex.id}`;
+                      return (
+                        <button
+                          key={ex.id}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          data-testid={`example-item-${ex.id}`}
+                          className={`problem-row ${active ? "is-selected" : ""}`}
+                          onClick={() => handlePickExample(ex)}
+                        >
+                          <div className="problem-row-main">
+                            <span className="problem-title">{ex.title}</span>
+                            <span className="problem-slug">
+                              {ex.description}
+                            </span>
+                          </div>
+                          <div className="problem-row-meta">
+                            <span className="meta-chip">{ex.method}()</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="picker-side-actions">
+          {canCustomizeInConfig && (
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              data-testid="blank-custom-btn"
-              onClick={onSelectBlankCustom}
+              data-testid="customize-config-btn"
+              onClick={onCustomizeInConfig}
             >
-              New Blank Custom Problem
+              Customize inputs
             </button>
-            <span className="custom-hint">
-              Or pick a built-in example below to inspect Solution A, Solution B, and config.py:
-            </span>
-          </div>
-          <div className="problem-list" role="listbox" aria-label="Built-in examples">
-            {examples.map((ex) => {
-              const key = `example:${ex.id}`;
-              const active = selectedKey === key;
-              return (
-                <button
-                  key={ex.id}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  data-testid={`example-item-${ex.id}`}
-                  className={`problem-row ${active ? "is-selected" : ""}`}
-                  onClick={() => onSelectExample(ex)}
-                >
-                  <div className="problem-row-main">
-                    <span className="problem-id">{ex.id}</span>
-                    <span className="problem-title">{ex.title}</span>
-                  </div>
-                  <div className="problem-row-meta">
-                    <span className="meta-chip">{ex.method}()</span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            data-testid="blank-custom-btn"
+            onClick={handlePickBlankCustom}
+          >
+            Custom problem
+          </button>
+        </div>
+      </div>
+
+      {selectedMeta && (
+        <div className="context-sub picker-meta-line">
+          {selectedMeta.description && <span>{selectedMeta.description}</span>}
+          {selectedMeta.constraints && (
+            <span className="mono-num">{selectedMeta.constraints}</span>
+          )}
+          {selectedMeta.caseInfo && <span>{selectedMeta.caseInfo}</span>}
+          {selectedMeta.unsupportedReason && (
+            <span className="warn-copy">{selectedMeta.unsupportedReason}</span>
+          )}
         </div>
       )}
     </section>

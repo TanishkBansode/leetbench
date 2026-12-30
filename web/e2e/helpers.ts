@@ -190,33 +190,64 @@ export async function setMode(page: Page, mode: "run" | "compare"): Promise<void
   }
 }
 
+async function openProblemDropdown(page: Page): Promise<void> {
+  const menu = page.getByTestId("problem-picker-menu");
+  if (!(await menu.isVisible())) {
+    await page.getByTestId("problem-picker-trigger").click();
+    await expect(menu).toBeVisible();
+  }
+}
+
 export async function selectTier1Problem(page: Page, slug: string): Promise<void> {
-  await page.getByTestId("tab-tier1").click();
-  await page.getByTestId("tier1-search").fill(slug);
+  await openProblemDropdown(page);
   const item = page.getByTestId(`problem-item-${slug}`);
+  if (!(await item.isVisible())) {
+    await page.getByTestId("problem-search").fill(slug);
+  }
+  await expect(item).toBeVisible({ timeout: 20_000 });
   await item.click();
-  await expect(item).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("problem-picker-menu")).toBeHidden();
 }
 
 export async function selectTier2Problem(page: Page, slug: string): Promise<void> {
-  await page.getByTestId("tab-tier2").click();
-  const search = page.getByTestId("tier2-search");
-  await expect(search).toBeVisible({ timeout: 20_000 });
+  await openProblemDropdown(page);
+  const search = page.getByTestId("problem-search");
+  if (!(await search.isVisible())) {
+    await page.getByRole("button", { name: /Back to problems/i }).click();
+    await expect(search).toBeVisible();
+  }
   await search.fill(slug);
   const item = page.getByTestId(`problem-item-${slug}`);
+  await expect(item).toBeVisible({ timeout: 20_000 });
   await item.click();
-  await expect(item).toHaveAttribute("aria-selected", "true", { timeout: 20_000 });
+  await expect(page.getByTestId("problem-picker-menu")).toBeHidden({ timeout: 20_000 });
 }
 
 export async function selectTier3Template(page: Page, name: string): Promise<void> {
-  await page.getByTestId("tab-tier3").click();
+  await openProblemDropdown(page);
+  const tplBtn = page.getByTestId("open-templates-view-btn");
+  if (await tplBtn.isVisible()) {
+    await tplBtn.click();
+  }
   const item = page.getByTestId(`template-item-${name}`);
+  await expect(item).toBeVisible();
   await item.click();
-  await expect(item).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("problem-picker-menu")).toBeHidden();
+}
+
+export async function selectExample(page: Page, id: string): Promise<void> {
+  await openProblemDropdown(page);
+  const exBtn = page.getByTestId("open-examples-view-btn");
+  if (await exBtn.isVisible()) {
+    await exBtn.click();
+  }
+  const item = page.getByTestId(`example-item-${id}`);
+  await expect(item).toBeVisible();
+  await item.click();
+  await expect(page.getByTestId("problem-picker-menu")).toBeHidden();
 }
 
 export async function openBlankCustomProblem(page: Page): Promise<void> {
-  await page.getByTestId("tab-custom").click();
   await page.getByTestId("blank-custom-btn").click();
   await expect(page.getByTestId("editor-config-py")).toBeVisible();
   await expect(page.getByTestId("selected-problem-title")).toContainText("Custom Problem");

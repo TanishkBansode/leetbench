@@ -8,6 +8,7 @@ import {
   getWorkerPillMetrics,
   openBlankCustomProblem,
   runAndAwaitResults,
+  selectExample,
   selectTier1Problem,
   selectTier2Problem,
   selectTier3Template,
@@ -134,11 +135,10 @@ test.describe("Memory Efficiency, Lazy Loading, & Stability", () => {
     const tracker = attachPageMonitors(page);
     await waitForInitialCatalog(page, server.url);
 
-    // Browse Tier 1, Tier 3, Custom — Tier-2 index and chunks must NOT be fetched.
+    // Browse built-in problems, templates, and examples — Tier-2 index and chunks must NOT be fetched.
     await selectTier1Problem(page, "contains-duplicate");
     await selectTier3Template(page, "array");
-    await page.getByTestId("tab-custom").click();
-    await page.getByTestId("example-item-01_linear_vs_binary_search").click();
+    await selectExample(page, "01_linear_vs_binary_search");
 
     const tier2IndexReqsBefore = tracker.requestedUrls.filter((u) =>
       u.includes("/data/tier2/index.json"),
@@ -149,9 +149,13 @@ test.describe("Memory Efficiency, Lazy Loading, & Stability", () => {
     expect(tier2IndexReqsBefore).toEqual([]);
     expect(tier2ChunkReqsBefore).toEqual([]);
 
-    // Open Tier-2 tab -> index.json fetched once, ZERO problem chunks preloaded.
-    await page.getByTestId("tab-tier2").click();
-    await expect(page.getByTestId("tier2-search")).toBeVisible({
+    // Open dropdown and click "Show all" -> index.json fetched once, ZERO problem chunks preloaded.
+    await page.getByTestId("problem-picker-trigger").click();
+    await page.getByTestId("load-all-problems-btn").click();
+    await expect(page.getByTestId("problem-search")).toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(page.getByTestId("problems-loading")).toBeHidden({
       timeout: 20_000,
     });
 

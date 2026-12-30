@@ -6,6 +6,7 @@ import {
   configureOptions,
   downloadJsonReport,
   runAndAwaitResults,
+  selectExample,
   selectTier1Problem,
   selectTier3Template,
   setCodeMirrorValue,
@@ -130,8 +131,7 @@ test.describe("Browser Noise Reduction & Timeout Protection", () => {
     await waitForInitialCatalog(page, server.url);
 
     // 1) O(N) vs O(N^2) via 02_quadratic_vs_linear example (adversarial stratum exercises full O(N^2))
-    await page.getByTestId("tab-custom").click();
-    await page.getByTestId("example-item-02_quadratic_vs_linear").click();
+    await selectExample(page, "02_quadratic_vs_linear");
     await setMode(page, "compare");
     await configureOptions(page, {
       sizes: "500, 1000, 2000, 4000",

@@ -161,8 +161,12 @@ describe("App integration", () => {
     expect(fetchInitialSpy).toHaveBeenCalledTimes(1);
     expect(fetchTier2Spy).not.toHaveBeenCalled();
 
-    // Open Tier 2 tab -> triggers lazy Tier-2 fetch
-    fireEvent.click(screen.getByTestId("tab-tier2"));
+    // Open dropdown -> still does NOT fetch full problem list
+    fireEvent.click(screen.getByTestId("problem-picker-trigger"));
+    expect(fetchTier2Spy).not.toHaveBeenCalled();
+
+    // Click "Show all 2,869 problems" -> triggers lazy index fetch
+    fireEvent.click(screen.getByTestId("load-all-problems-btn"));
     await waitFor(() => {
       expect(fetchTier2Spy).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId("problem-item-trapping-rain-water")).toBeInTheDocument();
@@ -172,7 +176,7 @@ describe("App integration", () => {
     fireEvent.click(screen.getByTestId("mode-compare"));
     expect(screen.getByTestId("editor-solution-b")).toBeInTheDocument();
 
-    // Customize in config.py -> config editor appears
+    // Customize inputs -> config editor appears
     fireEvent.click(screen.getByTestId("customize-config-btn"));
     expect(screen.getByTestId("editor-config-py")).toBeInTheDocument();
   });

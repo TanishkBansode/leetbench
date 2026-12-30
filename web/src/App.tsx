@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { CodeWorkspace } from "./components/CodeWorkspace";
-import { BrowserTab, ProblemBrowser } from "./components/ProblemBrowser";
+import { ProblemBrowser } from "./components/ProblemBrowser";
 import { ResultsPanel } from "./components/ResultsPanel";
 import { dataClient } from "./data/dataClient";
 import type {
@@ -129,7 +129,6 @@ function parseSizesText(raw: string): number[] | null {
 
 export const App: React.FC = () => {
   const [mode, setMode] = useState<"run" | "compare">("run");
-  const [activeTab, setActiveTab] = useState<BrowserTab>("tier1");
 
   const [manifest, setManifest] = useState<DataManifest | null>(null);
   const [tier1Problems, setTier1Problems] = useState<ProblemIndexEntry[]>([]);
@@ -212,11 +211,13 @@ export const App: React.FC = () => {
       setActiveProblemMeta({
         signature: `Solution.${chunk.method}(${chunk.param_names.join(", ")}) -> ${chunk.return_type}`,
         difficulty: chunk.difficulty,
-        description: `Tier 1 Curated · ${chunk.input_type} · N = ${chunk.n_meaning}`,
+        description: chunk.tags.length > 0 ? chunk.tags.slice(0, 4).join(", ") : `N = ${chunk.n_meaning}`,
         constraints: chunk.official_max_n
-          ? `min_n=${chunk.min_n}, official_max_n=${chunk.official_max_n}`
-          : `min_n=${chunk.min_n}`,
-        caseInfo: chunk.has_validate ? "config.validate() enabled" : undefined,
+          ? `N: ${chunk.min_n}..${chunk.official_max_n.toLocaleString()}`
+          : `N ≥ ${chunk.min_n}`,
+        caseInfo: chunk.has_validate
+          ? "Auto-generated scaled inputs + validator"
+          : "Auto-generated scaled inputs",
       });
       setSolutionACode(chunk.starter_code);
       setSolutionBCode(chunk.starter_code);
@@ -224,7 +225,7 @@ export const App: React.FC = () => {
       setSelectedStrata([]);
     } catch (err) {
       setRunError(
-        err instanceof Error ? err : new Error("Failed to load Tier-1 problem"),
+        err instanceof Error ? err : new Error("Failed to load problem"),
       );
     } finally {
       setLoadingProblemKey(null);
@@ -248,13 +249,13 @@ export const App: React.FC = () => {
       setActiveProblemMeta({
         signature: `Solution.${chunk.method}(${chunk.param_names.join(", ")}) -> ${chunk.return_type}`,
         difficulty: chunk.difficulty,
-        description: `Tier 2 Dataset (${chunk.split ?? "dataset"}) · ${chunk.tags.slice(0, 4).join(", ")}`,
+        description: chunk.tags.slice(0, 4).join(", "),
         unsupportedReason: chunk.supported ? null : chunk.unsupported_reason,
         caseInfo: chunk.has_cases
-          ? `${chunk.cases.length} static case(s) loaded${
+          ? `${chunk.cases.length} test case(s) loaded${
               chunk.total_case_count ? ` (of ${chunk.total_case_count})` : ""
             }`
-          : "Signature-derived generator schema (no static cases)",
+          : "Auto-generated inputs (no static test cases)",
       });
       setSolutionACode(chunk.starter_code);
       setSolutionBCode(chunk.starter_code);
@@ -262,12 +263,23 @@ export const App: React.FC = () => {
       setSelectedStrata([]);
     } catch (err) {
       setRunError(
-        err instanceof Error ? err : new Error("Failed to load Tier-2 problem"),
+        err instanceof Error ? err : new Error("Failed to load problem"),
       );
     } finally {
       setLoadingProblemKey(null);
     }
   }, []);
+
+  const handleSelectProblem = useCallback(
+    (entry: ProblemIndexEntry) => {
+      if (entry.tier === "curated") {
+        void handleSelectTier1(entry);
+      } else {
+        void handleSelectTier2(entry);
+      }
+    },
+    [handleSelectTier1, handleSelectTier2],
+  );
 
   const handleSelectTemplate = useCallback((tpl: TemplateEntry) => {
     const key = `template:${tpl.name}`;
@@ -337,9 +349,8 @@ export const App: React.FC = () => {
     if (!standalone) return;
     setConfigCode(standalone);
     setIsCustomSource(true);
-    setActiveTab("custom");
     setSelectedKey("custom:exported");
-    setActiveProblemLabel((prev) => `${prev} (custom config.py)`);
+    setActiveProblemLabel((prev) => `${prev} (custom inputs)`);
     setActiveTier1(null);
     setActiveTier2(null);
     setActiveTemplate(null);
@@ -375,31 +386,26 @@ export const App: React.FC = () => {
     };
   }, [handleSelectTier1]);
 
-  const handleTabChange = useCallback(
-    (tab: BrowserTab) => {
-      setActiveTab(tab);
-      if (tab === "tier2" && tier2Problems === null && !tier2Loading) {
-        setTier2Loading(true);
-        setTier2Error(null);
-        dataClient
-          .fetchTier2Index()
-          .then((list) => {
-            setTier2Problems(list);
-          })
-          .catch((err) => {
-            setTier2Error(
-              err instanceof Error
-                ? err.message
-                : "Failed to load Tier-2 index.",
-            );
-          })
-          .finally(() => {
-            setTier2Loading(false);
-          });
-      }
-    },
-    [tier2Problems, tier2Loading],
-  );
+  const handleRequestAllProblems = useCallback(() => {
+    if (tier2Problems !== null || tier2Loading) return;
+    setTier2Loading(true);
+    setTier2Error(null);
+    dataClient
+      .fetchTier2Index()
+      .then((list) => {
+        setTier2Problems(list);
+      })
+      .catch((err) => {
+        setTier2Error(
+          err instanceof Error
+            ? err.message
+            : "Failed to load full problem list.",
+        );
+      })
+      .finally(() => {
+        setTier2Loading(false);
+      });
+  }, [tier2Problems, tier2Loading]);
 
   const buildSourcePayload = (): ProblemSourcePayload => {
     if (isCustomSource) {
@@ -509,10 +515,10 @@ export const App: React.FC = () => {
         <div className="brand-block">
           <div className="brand-title-row">
             <h1 className="brand-title">cp-bench</h1>
-            <span className="brand-tag">Client-Side Pyodide Lab</span>
+            <span className="brand-tag">Low-Noise Benchmark</span>
           </div>
           <p className="brand-subtitle">
-            Low-noise algorithm benchmarking with calibrated batching, A/A noise-floor calibration, and empirical scaling
+            Pick a problem, paste your Python solution, and get reliable timing &amp; scaling results
           </p>
         </div>
 
@@ -579,60 +585,25 @@ export const App: React.FC = () => {
         )}
 
         <ProblemBrowser
-          activeTab={activeTab}
-          onTabChange={handleTabChange}
           manifest={manifest}
-          tier1Problems={tier1Problems}
-          tier2Problems={tier2Problems}
-          tier2Loading={tier2Loading}
-          tier2Error={tier2Error}
+          curatedProblems={tier1Problems}
+          allProblems={tier2Problems}
+          allProblemsLoading={tier2Loading}
+          allProblemsError={tier2Error}
           templates={templates}
           examples={examples}
           selectedKey={selectedKey}
+          selectedLabel={activeProblemLabel}
+          selectedMeta={activeProblemMeta}
           loadingProblemKey={loadingProblemKey}
           canCustomizeInConfig={canCustomizeInConfig}
-          onSelectTier1={handleSelectTier1}
-          onSelectTier2={handleSelectTier2}
+          onRequestAllProblems={handleRequestAllProblems}
+          onSelectProblem={handleSelectProblem}
           onSelectTemplate={handleSelectTemplate}
           onSelectExample={handleSelectExample}
           onSelectBlankCustom={handleSelectBlankCustom}
           onCustomizeInConfig={handleCustomizeInConfig}
         />
-
-        {/* Selected Problem Metadata Strip */}
-        <section className="problem-context-strip" aria-label="Selected problem details">
-          <div className="context-main">
-            <strong className="context-title" data-testid="selected-problem-title">
-              {activeProblemLabel}
-            </strong>
-            {activeProblemMeta?.difficulty && (
-              <span
-                className={`diff-badge diff-${activeProblemMeta.difficulty.toLowerCase()}`}
-              >
-                {activeProblemMeta.difficulty}
-              </span>
-            )}
-            <code className="context-signature">
-              {activeProblemMeta?.signature ?? "Solution.solve(...)"}
-            </code>
-          </div>
-          <div className="context-sub">
-            {activeProblemMeta?.description && (
-              <span>{activeProblemMeta.description}</span>
-            )}
-            {activeProblemMeta?.constraints && (
-              <span className="mono-num">{activeProblemMeta.constraints}</span>
-            )}
-            {activeProblemMeta?.caseInfo && (
-              <span>{activeProblemMeta.caseInfo}</span>
-            )}
-            {activeProblemMeta?.unsupportedReason && (
-              <span className="warn-copy">
-                {activeProblemMeta.unsupportedReason}
-              </span>
-            )}
-          </div>
-        </section>
 
         <CodeWorkspace
           mode={mode}
